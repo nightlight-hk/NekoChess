@@ -163,14 +163,32 @@ bool Searcher::see_ge(const Board& pos, Move m, int threshold) {
     return side != us;
 }
 
+void Searcher::stop() {
+    {
+        std::lock_guard<std::mutex> lock(stop_mtx_);
+        external_stop_.store(true, std::memory_order_release);
+    }
+    stop_cv_.notify_all();
+}
+
+bool Searcher::try_count_node() {
+    uint64_t nlim = time_mgr_.node_limit();
+    if (nlim > 0 && nodes_ >= nlim) {
+        internal_stop_ = true;
+        return false;
+    }
+    ++nodes_;
+    return true;
+}
+
 void Searcher::check_time() {
     uint64_t nlim = time_mgr_.node_limit();
     if (nlim > 0 && nodes_ >= nlim) {
-        stop_flag_.store(true, std::memory_order_relaxed);
+        internal_stop_ = true;
         return;
     }
     if (time_mgr_.should_stop_hard()) {
-        stop_flag_.store(true, std::memory_order_relaxed);
+        internal_stop_ = true;
     }
 }
 
@@ -249,7 +267,7 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
 
     if ((nodes_ & 2047ULL) == 0) {
         check_time();
-        if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+        if (is_stopped()) return 0;
     }
 
     const bool is_pv = (beta - alpha > 1);
@@ -334,13 +352,13 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
             if (!see_ge(pos, m, 0)) continue;
         }
 
+        if (!try_count_node()) return 0;
         pos.make_move(m);
         tt_.prefetch(pos.tt_key());
-        ++nodes_;
         int score = -qsearch(pos, -beta, -alpha, ply + 1);
         pos.unmake_move();
 
-        if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+        if (is_stopped()) return 0;
 
         if (score > best_score) {
             best_score = score;
@@ -363,7 +381,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
     if ((nodes_ & 2047ULL) == 0) {
         check_time();
-        if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+        if (is_stopped()) return 0;
     }
 
     if (ply > seldepth_) seldepth_ = ply;
@@ -437,16 +455,16 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             if (!movegen::has_legal_move(pos)) return 0; // Stalemate
             int r = 3 + depth / 4 + std::min((static_eval - beta) / 200, 3);
             move_stack_[ply] = MOVE_NONE;
+            if (!try_count_node()) return 0;
             pos.make_null_move();
-            ++nodes_;
             int score = -alphabeta(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cutnode, false, false);
             pos.unmake_null_move();
 
-            if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+            if (is_stopped()) return 0;
             if (score >= beta) {
                 if (depth >= 10) {
                     int v = alphabeta(pos, beta - 1, beta, std::max(2, depth - r), ply, cutnode, false, true);
-                    if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+                    if (is_stopped()) return 0;
                     if (v >= beta) {
                         return (score >= SCORE_MATE_IN_MAX_PLY) ? beta : score;
                     }
@@ -503,9 +521,9 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
         bool is_killer = (ply < MAX_PLY) && (m == killers_[ply][0] || m == killers_[ply][1]);
 
+        if (!try_count_node()) return 0;
         move_stack_[ply] = m;
         pos.make_move(m);
-        ++nodes_;
 
         int score;
         if (i == 0) {
@@ -585,15 +603,18 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
 SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_uci) {
     SearchInfo info;
-    stop_flag_.store(false, std::memory_order_relaxed);
+    // Never clear external_stop_ here; the controller resets it via prepare_search()
+    // after joining the previous worker and before spawning the new worker.
+    internal_stop_ = false;
     nodes_ = 0;
     seldepth_ = 0;
     print_uci_ = print_uci;
     time_mgr_.start(limits, pos.side_to_move(), move_overhead_ms_);
     tt_.new_search();
 
-    // Polyglot opening book probe (0 ms reply for moves 1-8)
-    if (own_book_ && book_.is_loaded() && !limits.infinite && limits.depth == 0) {
+    // Polyglot opening book probe (0 ms reply for moves 1-8; disabled for node-limited label searches)
+    if (own_book_ && book_.is_loaded() && !limits.infinite && limits.depth == 0 &&
+        limits.nodes == 0 && limits.soft_nodes == 0) {
         Move bm = book_.probe(pos, 8, false);
         if (bm != MOVE_NONE) {
             info.best_move = bm;
@@ -637,7 +658,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     Move prev_best = MOVE_NONE;
     int stable_depths = 0;
 
-    for (int depth = 1; depth <= max_depth; ++depth) {
+    for (int depth = 1; depth <= max_depth && !is_stopped(); ++depth) {
         int alpha = -SCORE_INFINITE;
         int beta  =  SCORE_INFINITE;
         int delta = 25;
@@ -653,7 +674,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
             seldepth_ = 0;
             score = alphabeta(pos, alpha, beta, depth, 0, false, false);
 
-            if (stop_flag_.load(std::memory_order_relaxed)) break;
+            if (is_stopped()) break;
 
             if (use_aspiration && score <= alpha) {
                 beta = (alpha + beta) / 2;
@@ -671,7 +692,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
             break;
         }
 
-        if (stop_flag_.load(std::memory_order_relaxed)) break;
+        if (is_stopped()) break;
 
         Move iter_best = pv_length_[0] > 0 ? pv_table_[0][0] : info.best_move;
         bool changed = (iter_best != prev_best);
@@ -699,6 +720,13 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
 
         if (time_mgr_.should_stop_soft(depth, changed, stable_depths, score_drop)) break;
         if (time_mgr_.node_limit() > 0 && nodes_ >= time_mgr_.node_limit()) break;
+        if (limits.soft_nodes > 0 && nodes_ >= limits.soft_nodes) break;
+    }
+
+    // In infinite mode, wait for an explicit stop before emitting bestmove
+    if (limits.infinite && !external_stop_.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(stop_mtx_);
+        stop_cv_.wait(lock, [this]() { return external_stop_.load(std::memory_order_acquire); });
     }
 
     info.nodes = nodes_;

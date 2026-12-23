@@ -7,7 +7,9 @@
 #include "types.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace nekochess {
@@ -28,7 +30,8 @@ public:
 
     void set_hash_mb(size_t mb) { tt_.resize(mb); }
     void clear();
-    void stop() { stop_flag_.store(true, std::memory_order_relaxed); }
+    void prepare_search() { external_stop_.store(false, std::memory_order_release); }
+    void stop();
 
     void set_move_overhead(int ms) { move_overhead_ms_ = ms; }
     void set_own_book(bool enabled) { own_book_ = enabled; }
@@ -47,6 +50,8 @@ private:
     int alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null, bool verifying = false);
     int qsearch(Board& pos, int alpha, int beta, int ply);
     void check_time();
+    bool is_stopped() const { return internal_stop_ || external_stop_.load(std::memory_order_relaxed); }
+    bool try_count_node();
 
     int score_move(const Board& pos, Move m, Move tt_move, int ply, Move prev_move) const;
     void update_quiet_history(Color stm, Move m, int bonus);
@@ -57,7 +62,10 @@ private:
     TimeManager time_mgr_;
     book::PolyglotBook book_;
 
-    std::atomic<bool> stop_flag_{ false };
+    std::atomic<bool> external_stop_{ false };
+    std::mutex stop_mtx_;
+    std::condition_variable stop_cv_;
+    bool internal_stop_ = false;
     uint64_t nodes_ = 0;
     int seldepth_ = 0;
     int move_overhead_ms_ = 15;

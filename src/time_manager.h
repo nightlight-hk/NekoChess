@@ -16,6 +16,7 @@ struct SearchLimits {
     int movestogo = 0;
     int depth = 0;
     uint64_t nodes = 0;
+    uint64_t soft_nodes = 0;
     int mate = 0;
     bool infinite = false;
 
