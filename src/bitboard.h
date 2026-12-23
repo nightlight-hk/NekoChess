@@ -5,7 +5,7 @@
 #include <bit>
 #include <cstdint>
 
-#if defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(NEKOCHESS_ENABLE_PEXT) && defined(__BMI2__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #define NEKOCHESS_USE_PEXT 1
 #endif
@@ -63,36 +63,33 @@ extern Bitboard PAWN_ATTACKS[COLOR_NB][SQUARE_NB];
 extern Bitboard BETWEEN_BB[SQUARE_NB][SQUARE_NB];
 extern Bitboard LINE_BB[SQUARE_NB][SQUARE_NB];
 
-#ifdef NEKOCHESS_USE_PEXT
-struct PextEntry {
+struct SliderEntry {
     const Bitboard* attacks;
     Bitboard mask;
+    Bitboard magic;
+    unsigned shift;
 };
 
-extern PextEntry ROOK_TABLE[SQUARE_NB];
-extern PextEntry BISHOP_TABLE[SQUARE_NB];
+extern SliderEntry ROOK_TABLE[SQUARE_NB];
+extern SliderEntry BISHOP_TABLE[SQUARE_NB];
 
 inline Bitboard bishop_attacks(Square sq, Bitboard occ) {
-    const PextEntry& e = BISHOP_TABLE[sq];
+    const SliderEntry& e = BISHOP_TABLE[sq];
+#ifdef NEKOCHESS_USE_PEXT
     return e.attacks[_pext_u64(occ, e.mask)];
-}
-
-inline Bitboard rook_attacks(Square sq, Bitboard occ) {
-    const PextEntry& e = ROOK_TABLE[sq];
-    return e.attacks[_pext_u64(occ, e.mask)];
-}
 #else
-Bitboard bishop_attacks_slow(Square sq, Bitboard occ);
-Bitboard rook_attacks_slow(Square sq, Bitboard occ);
-
-inline Bitboard bishop_attacks(Square sq, Bitboard occ) {
-    return bishop_attacks_slow(sq, occ);
+    return e.attacks[((occ & e.mask) * e.magic) >> e.shift];
+#endif
 }
 
 inline Bitboard rook_attacks(Square sq, Bitboard occ) {
-    return rook_attacks_slow(sq, occ);
-}
+    const SliderEntry& e = ROOK_TABLE[sq];
+#ifdef NEKOCHESS_USE_PEXT
+    return e.attacks[_pext_u64(occ, e.mask)];
+#else
+    return e.attacks[((occ & e.mask) * e.magic) >> e.shift];
 #endif
+}
 
 inline Bitboard queen_attacks(Square sq, Bitboard occ) {
     return bishop_attacks(sq, occ) | rook_attacks(sq, occ);
@@ -119,5 +116,6 @@ inline Bitboard line_bb(Square s1, Square s2) {
 }
 
 void init();
+bool run_selftest();
 
 } // namespace nekochess::bitboard

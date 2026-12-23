@@ -196,6 +196,14 @@ int run_selftest() {
     int failures = 0;
     Board pos;
 
+    // 0. Bitboard Fancy Magic / PEXT slider attack verification
+    if (!bitboard::run_selftest()) {
+        std::cerr << "FAIL: bitboard slider selftest\n";
+        ++failures;
+    } else {
+        std::cout << "PASS: bitboard slider attacks (10k random occupancies)\n";
+    }
+
     // 1. PeSTO eval symmetry test
     pos.set_fen(STARTPOS_FEN, false);
     int ew = eval::evaluate_pesto(pos);
