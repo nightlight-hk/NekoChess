@@ -42,6 +42,7 @@ Bitboard ray_attacks(Square sq, Bitboard occ, const int df[], const int dr[], in
     return attacks;
 }
 
+#ifdef NEKOCHESS_USE_PEXT
 Bitboard rook_mask(Square sq) {
     Bitboard mask = 0;
     int f0 = file_of(sq);
@@ -63,6 +64,7 @@ Bitboard bishop_mask(Square sq) {
     for (int f = f0 - 1, r = r0 - 1; f >= 1 && r >= 1; --f, --r) mask |= sq_bb(make_square(f, r));
     return mask;
 }
+#endif
 
 constexpr int ROOK_DF[4]   = { 1, -1,  0,  0 };
 constexpr int ROOK_DR[4]   = { 0,  0,  1, -1 };
