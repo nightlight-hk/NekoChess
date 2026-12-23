@@ -55,6 +55,11 @@ void TranspositionTable::store(Key key, Move move, int score, int static_eval, i
     TTEntry& e = table_[index(key)];
     bool same_key = (e.key == key);
 
+    // Protect deeper same-key main entries from shallow quiescence overwrites
+    if (same_key && depth == 0 && e.depth > 0 && e.gen() == gen_) {
+        return;
+    }
+
     // Replace policy:
     //  - Always replace empty slot or exact bound or older generation
     //  - On same key, replace if depth >= existing - 3 or exact

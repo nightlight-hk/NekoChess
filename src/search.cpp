@@ -245,7 +245,6 @@ void Searcher::print_info(const Board& pos, int depth, int score, int bound_flag
 }
 
 int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
-    if (ply >= MAX_PLY - 1) return eval::evaluate(pos);
     if (ply > seldepth_) seldepth_ = ply;
 
     if ((nodes_ & 2047ULL) == 0) {
@@ -255,11 +254,28 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
 
     const bool is_pv = (beta - alpha > 1);
     const bool in_check = pos.in_check();
+    const bool is_draw_state = (pos.halfmove_clock() >= 100 ||
+                                pos.is_repetition(ply) ||
+                                pos.is_insufficient_material());
+
+    // Unified terminal & draw handling BEFORE TT probe and stand pat
+    if (in_check) {
+        if (!movegen::has_legal_move(pos)) return -SCORE_MATE + ply;
+        if (is_draw_state) return 0;
+    } else {
+        if (is_draw_state) return 0;
+        if (!movegen::has_legal_move(pos)) return 0; // Stalemate
+    }
+
+    if (ply >= MAX_PLY - 1) return eval::evaluate(pos);
+
+    const Key key = pos.tt_key();
+    const int orig_alpha = alpha;
 
     // TT probe
     TTEntry tte{};
     Move tt_move = MOVE_NONE;
-    bool tt_hit = tt_.probe(pos.hash(), tte);
+    bool tt_hit = tt_.probe(key, tte);
     if (tt_hit) {
         tt_move = tte.move;
         if (!is_pv) {
@@ -277,7 +293,6 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
     int best_score = -SCORE_INFINITE;
 
     if (!in_check) {
-        if (pos.is_insufficient_material() || pos.is_repetition(ply)) return 0;
         static_eval = tt_hit && tte.static_eval != SCORE_NONE ? static_cast<int>(tte.static_eval)
                                                               : eval::evaluate(pos);
         if (static_eval >= beta) return static_eval;
@@ -287,12 +302,6 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
 
     movegen::MoveList list;
     movegen::generate_noisy(pos, list);
-
-    if (in_check && list.count == 0) {
-        return -SCORE_MATE + ply;
-    }
-
-    if (!in_check && pos.halfmove_clock() >= 100) return 0;
 
     int scores[256];
     for (int i = 0; i < list.count; ++i) {
@@ -309,7 +318,6 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
         }
     }
 
-    int orig_alpha = alpha;
     Move best_move = MOVE_NONE;
 
     for (int i = 0; i < list.count; ++i) {
@@ -327,7 +335,7 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
         }
 
         pos.make_move(m);
-        tt_.prefetch(pos.hash());
+        tt_.prefetch(pos.tt_key());
         ++nodes_;
         int score = -qsearch(pos, -beta, -alpha, ply + 1);
         pos.unmake_move();
@@ -346,7 +354,7 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
 
     Bound b = (best_score >= beta) ? BOUND_LOWER :
               (best_score > orig_alpha) ? BOUND_EXACT : BOUND_UPPER;
-    tt_.store(pos.hash(), best_move, best_score, static_eval, 0, b, ply);
+    tt_.store(key, best_move, best_score, static_eval, 0, b, ply);
     return best_score;
 }
 
@@ -365,7 +373,9 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
     const bool in_check = pos.in_check();
 
     if (!is_root) {
-        if (pos.is_insufficient_material() || pos.is_repetition(ply)) {
+        if (pos.halfmove_clock() >= 100 || pos.is_insufficient_material() || pos.is_repetition(ply)) {
+            // Mate takes precedence over draw claims
+            if (in_check && !movegen::has_legal_move(pos)) return -SCORE_MATE + ply;
             return 0;
         }
         // Mate distance pruning
@@ -374,7 +384,10 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         if (alpha >= beta) return alpha;
     }
 
-    if (ply >= MAX_PLY - 1) return eval::evaluate(pos);
+    if (ply >= MAX_PLY - 1) {
+        if (!movegen::has_legal_move(pos)) return in_check ? (-SCORE_MATE + ply) : 0;
+        return eval::evaluate(pos);
+    }
 
     // Check extension
     if (in_check && ply < MAX_PLY - 2) {
@@ -385,10 +398,12 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         return qsearch(pos, alpha, beta, ply);
     }
 
+    const Key key = pos.tt_key();
+
     // TT Probe
     TTEntry tte{};
     Move tt_move = MOVE_NONE;
-    bool tt_hit = tt_.probe(pos.hash(), tte);
+    bool tt_hit = tt_.probe(key, tte);
     if (tt_hit) {
         tt_move = tte.move;
         if (!is_pv && static_cast<int>(tte.depth) >= depth) {
@@ -412,11 +427,14 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
     if (!is_pv && !in_check && !verifying && std::abs(beta) < SCORE_MATE_IN_MAX_PLY) {
         // Reverse Futility Pruning (RFP)
         if (depth <= 7 && static_eval - 85 * depth >= beta) {
+            if (!movegen::has_legal_move(pos)) return 0; // Stalemate
             return static_eval;
         }
 
-        // Null-Move Pruning (NMP)
-        if (allow_null && depth >= 3 && static_eval >= beta && pos.has_non_pawn_material(pos.side_to_move())) {
+        // Null-Move Pruning (NMP) — disabled near the 50-move boundary
+        if (allow_null && depth >= 3 && pos.halfmove_clock() < 96 &&
+            static_eval >= beta && pos.has_non_pawn_material(pos.side_to_move())) {
+            if (!movegen::has_legal_move(pos)) return 0; // Stalemate
             int r = 3 + depth / 4 + std::min((static_eval - beta) / 200, 3);
             move_stack_[ply] = MOVE_NONE;
             pos.make_null_move();
@@ -449,11 +467,6 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
     if (list.count == 0) {
         return in_check ? (-SCORE_MATE + ply) : 0;
-    }
-
-    // 50-move draw (checked after checkmate check so mate on move 100 is scored as mate)
-    if (!is_root && pos.halfmove_clock() >= 100) {
-        return 0;
     }
 
     Move prev_move = (ply > 0) ? move_stack_[ply - 1] : MOVE_NONE;
@@ -566,7 +579,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
     Bound bound = (best_score >= beta) ? BOUND_LOWER :
                   (best_score > orig_alpha) ? BOUND_EXACT : BOUND_UPPER;
-    tt_.store(pos.hash(), best_move, best_score, static_eval, depth, bound, ply);
+    tt_.store(key, best_move, best_score, static_eval, depth, bound, ply);
     return best_score;
 }
 
