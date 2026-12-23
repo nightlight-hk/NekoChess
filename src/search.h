@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace nekochess {
@@ -63,6 +64,13 @@ struct SearchWorker {
     int root_depth_ = 0;
     bool internal_stop_ = false;
 
+    // Last fully completed iteration snapshot (read by main thread only after helpers stop)
+    int completed_depth_ = 0;
+    int completed_score_ = 0;
+    Move completed_best_move_ = MOVE_NONE;
+    Move completed_pv_[MAX_PLY];
+    int completed_pv_len_ = 0;
+
     SearchWorker(Searcher& owner, int thread_id);
     ~SearchWorker();
 
@@ -84,7 +92,8 @@ struct SearchWorker {
     void update_capture_history(Piece attacker, Square to, PieceType victim, int bonus);
     int get_quiet_history(Color stm, Move m, Piece p, int ply) const;
     void update_pv(int ply, Move m);
-    void print_info(const Board& pos, int depth, int score, int bound_flag, int active_threads) const;
+    void print_info(const Board& pos, int depth, int score, int bound_flag, int active_threads,
+                    const Move* override_pv = nullptr, int override_pv_len = -1) const;
 };
 
 class Searcher {
@@ -127,12 +136,25 @@ private:
                external_stop_.load(std::memory_order_relaxed);
     }
     uint64_t total_nodes(int active_threads) const;
+    void helper_loop(int worker_idx);
+    void stop_pool();
 
     TranspositionTable tt_;
     TimeManager time_mgr_;
     book::PolyglotBook book_;
     std::vector<std::unique_ptr<SearchWorker>> workers_;
+    std::vector<std::thread> helper_threads_;
     int num_threads_ = 1;
+
+    // Persistent helper thread pool coordination (never held simultaneously with stop_mtx_)
+    std::mutex pool_mtx_;
+    std::condition_variable pool_cv_;
+    std::condition_variable done_cv_;
+    uint64_t pool_gen_ = 0;
+    int active_helpers_ = 0;
+    bool pool_shutdown_ = false;
+    Board pool_root_pos_;
+    int pool_max_depth_ = 0;
 
     std::atomic<bool> external_stop_{ false };
     std::atomic<bool> search_stop_{ false };

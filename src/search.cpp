@@ -343,6 +343,11 @@ void SearchWorker::reset_for_search() {
     nmp_min_ply_ = 0;
     root_depth_ = 0;
     internal_stop_ = false;
+    completed_depth_ = 0;
+    completed_score_ = 0;
+    completed_best_move_ = MOVE_NONE;
+    completed_pv_len_ = 0;
+    std::memset(completed_pv_, 0, sizeof(completed_pv_));
     std::memset(root_move_nodes_, 0, sizeof(root_move_nodes_));
 }
 
@@ -423,7 +428,8 @@ void SearchWorker::update_pv(int ply, Move m) {
     pv_length_[ply] = pv_length_[ply + 1] + 1;
 }
 
-void SearchWorker::print_info(const Board& pos, int depth, int score, int bound_flag, int active_threads) const {
+void SearchWorker::print_info(const Board& pos, int depth, int score, int bound_flag,
+                              int active_threads, const Move* override_pv, int override_pv_len) const {
     if (!owner_.print_uci_) return;
     int64_t elapsed = std::max<int64_t>(1, owner_.time_mgr_.elapsed_ms());
     uint64_t nodes = owner_.total_nodes(active_threads);
@@ -443,8 +449,10 @@ void SearchWorker::print_info(const Board& pos, int depth, int score, int bound_
 
     Board copy = pos;
     copy.attach_nnue(nullptr);
-    for (int i = 0; i < pv_length_[0]; ++i) {
-        Move m = pv_table_[0][i];
+    const Move* pv = (override_pv != nullptr) ? override_pv : pv_table_[0];
+    const int len = (override_pv_len >= 0) ? override_pv_len : pv_length_[0];
+    for (int i = 0; i < len; ++i) {
+        Move m = pv[i];
         if (m == MOVE_NONE) break;
         std::cout << " " << copy.move_to_uci(m);
         copy.make_move(m);
@@ -904,10 +912,10 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
 void SearchWorker::run_helper(Board pos, int max_depth) {
     NnueScopeGuard nnue_guard(pos, nnue_state_.get());
 
+    const int stride = 2 + (thread_id_ % 3); // diversified depth skips: strides 2, 3, 4
     int prev_score = 0;
     for (int depth = 1; depth <= max_depth && !is_stopped(); ++depth) {
-        // Lazy SMP depth-skip diversification across helper threads
-        if (depth > 1 && ((depth + thread_id_) % 4 == 0)) continue;
+        if (depth > 1 && ((depth + thread_id_) % stride == 0)) continue;
 
         root_depth_ = depth;
         int alpha = -SCORE_INFINITE;
@@ -946,6 +954,14 @@ void SearchWorker::run_helper(Board pos, int max_depth) {
         publish_nodes();
         if (is_stopped()) break;
         prev_score = score;
+
+        if (pv_length_[0] > 0) {
+            completed_depth_ = depth;
+            completed_score_ = score;
+            completed_best_move_ = pv_table_[0][0];
+            completed_pv_len_ = std::min(pv_length_[0], MAX_PLY);
+            std::memcpy(completed_pv_, pv_table_[0], static_cast<size_t>(completed_pv_len_) * sizeof(Move));
+        }
     }
     publish_nodes();
 }
@@ -967,18 +983,73 @@ Searcher::Searcher() {
     clear();
 }
 
-Searcher::~Searcher() = default;
+Searcher::~Searcher() {
+    stop_pool();
+}
+
+void Searcher::helper_loop(int worker_idx) {
+    uint64_t seen_gen = 0;
+    while (true) {
+        Board hpos;
+        int max_d = 0;
+        {
+            std::unique_lock<std::mutex> lock(pool_mtx_);
+            pool_cv_.wait(lock, [this, seen_gen]() {
+                return pool_shutdown_ || pool_gen_ != seen_gen;
+            });
+            if (pool_shutdown_) break;
+            hpos = pool_root_pos_;
+            max_d = pool_max_depth_;
+            seen_gen = pool_gen_;
+        }
+
+        workers_[worker_idx]->run_helper(std::move(hpos), max_d);
+
+        {
+            std::lock_guard<std::mutex> lock(pool_mtx_);
+            --active_helpers_;
+            if (active_helpers_ == 0) {
+                done_cv_.notify_one();
+            }
+        }
+    }
+}
+
+void Searcher::stop_pool() {
+    if (helper_threads_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(pool_mtx_);
+        pool_shutdown_ = true;
+        search_stop_.store(true, std::memory_order_release);
+    }
+    pool_cv_.notify_all();
+    for (auto& t : helper_threads_) {
+        if (t.joinable()) t.join();
+    }
+    helper_threads_.clear();
+    {
+        std::lock_guard<std::mutex> lock(pool_mtx_);
+        pool_shutdown_ = false;
+        active_helpers_ = 0;
+        search_stop_.store(false, std::memory_order_release);
+    }
+}
 
 void Searcher::set_threads(int n) {
     n = std::clamp(n, 1, 256);
+    if (n == num_threads_) return;
+    stop_pool();
     num_threads_ = n;
-    if (static_cast<int>(workers_.size()) < n) {
-        workers_.reserve(static_cast<size_t>(n));
-        for (int i = static_cast<int>(workers_.size()); i < n; ++i) {
-            workers_.push_back(std::make_unique<SearchWorker>(*this, i));
+    workers_.clear();
+    workers_.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        workers_.push_back(std::make_unique<SearchWorker>(*this, i));
+    }
+    if (n > 1) {
+        helper_threads_.reserve(static_cast<size_t>(n - 1));
+        for (int i = 1; i < n; ++i) {
+            helper_threads_.emplace_back([this, i]() { helper_loop(i); });
         }
-    } else if (static_cast<int>(workers_.size()) > n) {
-        workers_.resize(static_cast<size_t>(n));
     }
 }
 
@@ -1144,33 +1215,35 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     info.best_move = root_moves.moves[0];
     const int max_depth = (limits.depth > 0) ? std::min(limits.depth, MAX_PLY - 2) : (MAX_PLY - 2);
 
-    // RAII guard ensures helper threads are always stopped and joined on every exit path
-    struct HelperGuard {
+    // RAII guard ensures persistent pool helpers finish before any shared state is read
+    struct PoolWaitGuard {
         Searcher& owner;
-        std::vector<std::thread> threads;
-        explicit HelperGuard(Searcher& s) : owner(s) {}
-        void stop_and_join() {
-            if (!threads.empty()) {
+        bool launched = false;
+        explicit PoolWaitGuard(Searcher& s) : owner(s) {}
+        void stop_and_wait() {
+            if (launched) {
                 owner.search_stop_.store(true, std::memory_order_release);
-                for (auto& t : threads) {
-                    if (t.joinable()) t.join();
+                {
+                    std::unique_lock<std::mutex> lock(owner.pool_mtx_);
+                    owner.done_cv_.wait(lock, [this]() { return owner.active_helpers_ == 0; });
                 }
-                threads.clear();
+                launched = false;
             }
             owner.search_stop_.store(false, std::memory_order_release);
         }
-        ~HelperGuard() { stop_and_join(); }
-    } helper_guard(*this);
+        ~PoolWaitGuard() { stop_and_wait(); }
+    } pool_guard(*this);
 
     if (active_threads > 1) {
-        helper_guard.threads.reserve(static_cast<size_t>(active_threads - 1));
-        for (int i = 1; i < active_threads; ++i) {
-            SearchWorker* w = workers_[i].get();
-            Board hpos = detached_root;
-            helper_guard.threads.emplace_back([w, hpos = std::move(hpos), max_depth]() mutable {
-                w->run_helper(std::move(hpos), max_depth);
-            });
+        {
+            std::lock_guard<std::mutex> lock(pool_mtx_);
+            pool_root_pos_ = detached_root;
+            pool_max_depth_ = max_depth;
+            active_helpers_ = active_threads - 1;
+            ++pool_gen_;
+            pool_guard.launched = true;
         }
+        pool_cv_.notify_all();
     }
 
     int prev_score = 0;
@@ -1234,6 +1307,15 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         info.nodes = total_nodes(active_threads);
         info.elapsed_ms = time_mgr_.elapsed_ms();
 
+        main_worker.completed_depth_ = depth;
+        main_worker.completed_score_ = score;
+        main_worker.completed_best_move_ = iter_best;
+        main_worker.completed_pv_len_ = std::min(main_worker.pv_length_[0], MAX_PLY);
+        if (main_worker.completed_pv_len_ > 0) {
+            std::memcpy(main_worker.completed_pv_, main_worker.pv_table_[0],
+                        static_cast<size_t>(main_worker.completed_pv_len_) * sizeof(Move));
+        }
+
         main_worker.print_info(pos, depth, score, BOUND_EXACT, active_threads);
 
         if (limits.mate > 0 && score >= SCORE_MATE_IN_MAX_PLY) {
@@ -1259,12 +1341,102 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         stop_cv_.wait(lock, [this]() { return external_stop_.load(std::memory_order_acquire); });
     }
 
-    // Stop and join all helpers before finalizing node count and emitting bestmove
-    helper_guard.stop_and_join();
+    // Stop and wait for all persistent helpers before reading helper snapshots
+    pool_guard.stop_and_wait();
 
     main_worker.publish_nodes();
     info.nodes = total_nodes(active_threads);
     info.elapsed_ms = time_mgr_.elapsed_ms();
+
+    // Best-thread voting & mate-preference across completed workers (after all helpers stopped)
+    if (active_threads > 1 && limits.mate == 0) {
+        int best_idx = 0;
+        int min_score = SCORE_INFINITE;
+        for (int i = 0; i < active_threads; ++i) {
+            const SearchWorker& w = *workers_[i];
+            if (w.completed_best_move_ != MOVE_NONE && w.completed_depth_ > 0) {
+                min_score = std::min(min_score, w.completed_score_);
+            }
+        }
+
+        if (min_score != SCORE_INFINITE) {
+            // Check strictly better forced mate first
+            bool picked_mate = false;
+            int best_mate_score = info.score;
+            for (int i = 1; i < active_threads; ++i) {
+                const SearchWorker& w = *workers_[i];
+                if (w.completed_best_move_ != MOVE_NONE &&
+                    w.completed_score_ >= SCORE_MATE_IN_MAX_PLY &&
+                    w.completed_score_ > best_mate_score) {
+                    best_mate_score = w.completed_score_;
+                    best_idx = i;
+                    picked_mate = true;
+                }
+            }
+
+            if (!picked_mate) {
+                // Accumulate vote weights per move across all completed workers
+                struct Vote { Move m; int64_t weight; };
+                std::vector<Vote> votes;
+                votes.reserve(static_cast<size_t>(active_threads));
+                auto add_vote = [&](Move m, int64_t wt) {
+                    for (auto& v : votes) {
+                        if (v.m == m) { v.weight += wt; return; }
+                    }
+                    votes.push_back({ m, wt });
+                };
+                auto get_vote = [&](Move m) -> int64_t {
+                    for (const auto& v : votes) {
+                        if (v.m == m) return v.weight;
+                    }
+                    return 0;
+                };
+
+                for (int i = 0; i < active_threads; ++i) {
+                    const SearchWorker& w = *workers_[i];
+                    if (w.completed_best_move_ != MOVE_NONE && w.completed_depth_ > 0) {
+                        int64_t wt = static_cast<int64_t>(w.completed_score_ - min_score + 10) *
+                                     static_cast<int64_t>(w.completed_depth_);
+                        add_vote(w.completed_best_move_, wt);
+                    }
+                }
+
+                int64_t main_vote = get_vote(info.best_move);
+                int best_depth = info.depth;
+                int best_score = info.score;
+                for (int i = 1; i < active_threads; ++i) {
+                    const SearchWorker& w = *workers_[i];
+                    if (w.completed_best_move_ == MOVE_NONE || w.completed_depth_ <= 0) continue;
+                    int64_t w_vote = get_vote(w.completed_best_move_);
+                    bool better = (w.completed_depth_ >= best_depth && w.completed_score_ > best_score) ||
+                                  (w.completed_depth_ > best_depth && w.completed_score_ >= best_score - 10);
+                    if (w_vote > main_vote && better) {
+                        main_vote = w_vote;
+                        best_depth = w.completed_depth_;
+                        best_score = w.completed_score_;
+                        best_idx = i;
+                    }
+                }
+            }
+
+            if (best_idx != 0) {
+                const SearchWorker& winner = *workers_[best_idx];
+                if (movegen::is_legal(pos, winner.completed_best_move_)) {
+                    info.best_move = winner.completed_best_move_;
+                    info.score = winner.completed_score_;
+                    info.depth = winner.completed_depth_;
+                    info.seldepth = winner.seldepth_;
+                    winner.print_info(pos, info.depth, info.score, BOUND_EXACT, active_threads,
+                                      winner.completed_pv_, winner.completed_pv_len_);
+                }
+            }
+        }
+    }
+
+    // Defense-in-depth legality guard before emitting bestmove
+    if (info.best_move == MOVE_NONE || !movegen::is_legal(pos, info.best_move)) {
+        info.best_move = root_moves.moves[0];
+    }
 
     if (print_uci_) {
         std::cout << "bestmove " << pos.move_to_uci(info.best_move) << "\n" << std::flush;
