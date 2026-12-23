@@ -22,8 +22,11 @@ struct MoveList {
 };
 
 void generate_legal(const Board& pos, MoveList& list);
-void generate_noisy(const Board& pos, MoveList& list); // Legal captures + promotions (all evasions if in check)
+void generate_noisy(const Board& pos, MoveList& list);  // Legal captures + promotions (all evasions if in check)
+void generate_quiets(const Board& pos, MoveList& list); // Legal non-captures, non-promotions (incl. castling)
+bool is_legal(const Board& pos, Move m);
 bool has_legal_move(const Board& pos);
+bool run_is_legal_selftest();
 
 uint64_t perft(Board& pos, int depth);
 uint64_t perft_divide(Board& pos, int depth);

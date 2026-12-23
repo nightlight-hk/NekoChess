@@ -295,6 +295,213 @@ void generate_noisy(const Board& pos, MoveList& list) {
     generate_moves_impl<true>(pos, list);
 }
 
+void generate_quiets(const Board& pos, MoveList& list) {
+    list.clear();
+    Color us = pos.side_to_move();
+    Color them = ~us;
+    Square king_sq = pos.king_square(us);
+    Bitboard occ = pos.occupied();
+    Bitboard empty = ~occ;
+
+    Bitboard checkers = pos.checkers_to(us);
+    if (checkers) {
+        // Callers use generate_noisy for all check evasions
+        return;
+    }
+
+    Bitboard pinned = compute_pinned(pos, us, king_sq);
+
+    // King quiet moves
+    Bitboard occ_no_king = occ ^ bitboard::sq_bb(king_sq);
+    Bitboard k_targets = bitboard::king_attacks(king_sq) & empty;
+    while (k_targets) {
+        Square to = bitboard::pop_lsb(k_targets);
+        if (!pos.is_square_attacked(to, them, occ_no_king)) {
+            list.push(make_move(king_sq, to, FLAG_QUIET));
+        }
+    }
+
+    // Pawn quiet pushes (excluding promotion rank)
+    Bitboard promo_rank = (us == WHITE) ? bitboard::RANK_7_BB : bitboard::RANK_2_BB;
+    Bitboard start_rank = (us == WHITE) ? bitboard::RANK_2_BB : bitboard::RANK_7_BB;
+    Bitboard pawns_normal = pos.pieces(us, PAWN) & ~promo_rank;
+    int push_dir = (us == WHITE) ? 8 : -8;
+
+    Bitboard push1 = ((us == WHITE) ? bitboard::shift_north(pawns_normal)
+                                    : bitboard::shift_south(pawns_normal)) & empty;
+    Bitboard p1 = push1;
+    while (p1) {
+        Square to = bitboard::pop_lsb(p1);
+        Square from = static_cast<Square>(static_cast<int>(to) - push_dir);
+        if (!(pinned & bitboard::sq_bb(from)) || (bitboard::line_bb(king_sq, from) & bitboard::sq_bb(to))) {
+            list.push(make_move(from, to, FLAG_QUIET));
+        }
+    }
+
+    Bitboard push2_src = ((us == WHITE) ? bitboard::shift_north(pawns_normal & start_rank)
+                                        : bitboard::shift_south(pawns_normal & start_rank)) & empty;
+    Bitboard push2 = ((us == WHITE) ? bitboard::shift_north(push2_src)
+                                    : bitboard::shift_south(push2_src)) & empty;
+    while (push2) {
+        Square to = bitboard::pop_lsb(push2);
+        Square from = static_cast<Square>(static_cast<int>(to) - 2 * push_dir);
+        if (!(pinned & bitboard::sq_bb(from)) || (bitboard::line_bb(king_sq, from) & bitboard::sq_bb(to))) {
+            list.push(make_move(from, to, FLAG_DOUBLE_PUSH));
+        }
+    }
+
+    // Knights (pinned knights cannot move)
+    Bitboard knights = pos.pieces(us, KNIGHT) & ~pinned;
+    while (knights) {
+        Square from = bitboard::pop_lsb(knights);
+        Bitboard targets = bitboard::knight_attacks(from) & empty;
+        while (targets) {
+            list.push(make_move(from, bitboard::pop_lsb(targets), FLAG_QUIET));
+        }
+    }
+
+    // Bishops & Queens (diagonal)
+    Bitboard diag = pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN);
+    while (diag) {
+        Square from = bitboard::pop_lsb(diag);
+        Bitboard targets = bitboard::bishop_attacks(from, occ) & empty;
+        if (pinned & bitboard::sq_bb(from)) targets &= bitboard::line_bb(king_sq, from);
+        while (targets) {
+            list.push(make_move(from, bitboard::pop_lsb(targets), FLAG_QUIET));
+        }
+    }
+
+    // Rooks & Queens (orthogonal)
+    Bitboard ortho = pos.pieces(us, ROOK) | pos.pieces(us, QUEEN);
+    while (ortho) {
+        Square from = bitboard::pop_lsb(ortho);
+        Bitboard targets = bitboard::rook_attacks(from, occ) & empty;
+        if (pinned & bitboard::sq_bb(from)) targets &= bitboard::line_bb(king_sq, from);
+        while (targets) {
+            list.push(make_move(from, bitboard::pop_lsb(targets), FLAG_QUIET));
+        }
+    }
+
+    // Castling
+    uint8_t rights = pos.castling_rights();
+    if (us == WHITE) {
+        if ((rights & CASTLE_WK) && is_castle_legal(pos, WHITE, king_sq, pos.castle_rook_sq(0), true))
+            list.push(make_move(king_sq, pos.castle_rook_sq(0), FLAG_CASTLE));
+        if ((rights & CASTLE_WQ) && is_castle_legal(pos, WHITE, king_sq, pos.castle_rook_sq(1), false))
+            list.push(make_move(king_sq, pos.castle_rook_sq(1), FLAG_CASTLE));
+    } else {
+        if ((rights & CASTLE_BK) && is_castle_legal(pos, BLACK, king_sq, pos.castle_rook_sq(2), true))
+            list.push(make_move(king_sq, pos.castle_rook_sq(2), FLAG_CASTLE));
+        if ((rights & CASTLE_BQ) && is_castle_legal(pos, BLACK, king_sq, pos.castle_rook_sq(3), false))
+            list.push(make_move(king_sq, pos.castle_rook_sq(3), FLAG_CASTLE));
+    }
+}
+
+bool is_legal(const Board& pos, Move m) {
+    if (m == MOVE_NONE) return false;
+
+    Square from = from_sq(m);
+    Square to = to_sq(m);
+    MoveFlag flag = move_flag(m);
+    if (from == to) return false;
+
+    // Reject unused flag values (5, 6, 7)
+    if (flag >= 5 && flag <= 7) return false;
+
+    Color us = pos.side_to_move();
+    Color them = ~us;
+    Piece moved = pos.piece_on(from);
+    if (moved == NO_PIECE || color_of(moved) != us) return false;
+
+    PieceType pt = type_of(moved);
+    Square king_sq = pos.king_square(us);
+    Bitboard occ = pos.occupied();
+
+    // Castling (must match active right & rook square, king-to-rook internal encoding)
+    if (flag == FLAG_CASTLE) {
+        if (pt != KING || from != king_sq) return false;
+        if (pos.checkers_to(us) != 0) return false;
+        uint8_t rights = pos.castling_rights();
+        if (us == WHITE) {
+            if ((rights & CASTLE_WK) && to == pos.castle_rook_sq(0))
+                return is_castle_legal(pos, WHITE, king_sq, to, true);
+            if ((rights & CASTLE_WQ) && to == pos.castle_rook_sq(1))
+                return is_castle_legal(pos, WHITE, king_sq, to, false);
+        } else {
+            if ((rights & CASTLE_BK) && to == pos.castle_rook_sq(2))
+                return is_castle_legal(pos, BLACK, king_sq, to, true);
+            if ((rights & CASTLE_BQ) && to == pos.castle_rook_sq(3))
+                return is_castle_legal(pos, BLACK, king_sq, to, false);
+        }
+        return false;
+    }
+
+    // Target occupancy vs flag
+    Piece target = pos.piece_on(to);
+    bool cap_flag = is_capture(m);
+    if (flag == FLAG_ENPASSANT) {
+        if (pt != PAWN || to != pos.ep_square() || target != NO_PIECE) return false;
+        if (!(bitboard::pawn_attacks(us, from) & bitboard::sq_bb(to))) return false;
+        Square cap_sq = static_cast<Square>(to ^ 8);
+        if (pos.piece_on(cap_sq) != make_piece(them, PAWN)) return false;
+        return is_ep_legal(pos, us, king_sq, from, to);
+    }
+
+    if (cap_flag) {
+        if (target == NO_PIECE || color_of(target) != them || type_of(target) == KING) return false;
+    } else {
+        if (target != NO_PIECE) return false;
+    }
+
+    // Piece movement geometry & flags
+    if (pt == PAWN) {
+        int rel_from_rank = relative_rank(us, rank_of(from));
+        int rel_to_rank = relative_rank(us, rank_of(to));
+        bool promo_flag_set = is_promotion(m);
+        if ((rel_to_rank == 7) != promo_flag_set) return false;
+
+        int push_dir = (us == WHITE) ? 8 : -8;
+        if (flag == FLAG_DOUBLE_PUSH) {
+            if (rel_from_rank != 1 || static_cast<int>(to) != static_cast<int>(from) + 2 * push_dir) return false;
+            Square mid = static_cast<Square>(static_cast<int>(from) + push_dir);
+            if (pos.piece_on(mid) != NO_PIECE) return false;
+        } else if (cap_flag) {
+            if (!(bitboard::pawn_attacks(us, from) & bitboard::sq_bb(to))) return false;
+        } else {
+            if (static_cast<int>(to) != static_cast<int>(from) + push_dir) return false;
+        }
+    } else {
+        if (is_promotion(m) || flag == FLAG_DOUBLE_PUSH) return false;
+        Bitboard attacks = 0;
+        switch (pt) {
+            case KNIGHT: attacks = bitboard::knight_attacks(from); break;
+            case BISHOP: attacks = bitboard::bishop_attacks(from, occ); break;
+            case ROOK:   attacks = bitboard::rook_attacks(from, occ); break;
+            case QUEEN:  attacks = bitboard::queen_attacks(from, occ); break;
+            case KING:   attacks = bitboard::king_attacks(from); break;
+            default:     return false;
+        }
+        if (!(attacks & bitboard::sq_bb(to))) return false;
+    }
+
+    // King safety
+    if (pt == KING) {
+        return !pos.is_square_attacked(to, them, occ ^ bitboard::sq_bb(from));
+    }
+
+    Bitboard checkers = pos.checkers_to(us);
+    if (checkers) {
+        if (bitboard::more_than_one(checkers)) return false;
+        Square chk_sq = bitboard::lsb(checkers);
+        Bitboard evade_mask = bitboard::between_bb(king_sq, chk_sq) | bitboard::sq_bb(chk_sq);
+        if (!(evade_mask & bitboard::sq_bb(to))) return false;
+    }
+
+    Bitboard occ_after = (occ ^ bitboard::sq_bb(from)) | bitboard::sq_bb(to);
+    Bitboard enemy_mask = pos.pieces(them) & ~bitboard::sq_bb(to);
+    return (pos.attackers_to(king_sq, occ_after) & enemy_mask) == 0;
+}
+
 bool has_legal_move(const Board& pos) {
     Color us = pos.side_to_move();
     Color them = ~us;
@@ -436,6 +643,74 @@ uint64_t perft_divide(Board& pos, int depth) {
     }
     std::cout << "\nNodes searched: " << total << "\n";
     return total;
+}
+
+bool run_is_legal_selftest() {
+    const char* fens[] = {
+        STARTPOS_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+        "7k/P7/8/8/8/8/8/K7 w - - 0 1",
+        "1r5k/P7/8/8/8/8/8/K7 w - - 0 1",
+        "7k/8/8/8/8/8/8/rRK2R2 w BF - 0 1",
+        "r2k3r/pp1ppppp/2n2n2/2p5/2P5/2N2N2/PP1PPPPP/R2K3R w AHah - 0 1",
+        "k7/8/8/8/8/8/8/4KR1R w F - 0 1",
+        "7k/8/8/8/8/8/1q6/KR6 w - - 0 1",
+    };
+
+    uint64_t rng = 0xCAFEBABE12345678ULL;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ULL;
+    };
+
+    for (const char* f : fens) {
+        Board pos;
+        if (!pos.set_fen(f, true)) return false;
+
+        MoveList legal, noisy, quiets;
+        generate_legal(pos, legal);
+        generate_noisy(pos, noisy);
+        generate_quiets(pos, quiets);
+
+        // Verify partition: legal == noisy U quiets (disjoint)
+        if (noisy.count + quiets.count != legal.count) {
+            std::cerr << "FAIL: noisy+quiets count mismatch on " << f
+                      << " noisy=" << noisy.count << " quiets=" << quiets.count
+                      << " legal=" << legal.count << "\n";
+            return false;
+        }
+
+        // Every legal move must pass is_legal
+        for (Move m : legal) {
+            if (!is_legal(pos, m)) {
+                std::cerr << "FAIL: is_legal rejected legal move " << pos.move_to_uci(m)
+                          << " on " << f << "\n";
+                return false;
+            }
+        }
+
+        // Fuzz 4,500 random 16-bit moves per FEN (~50k total)
+        auto in_legal = [&](Move m) {
+            for (Move lm : legal) if (lm == m) return true;
+            return false;
+        };
+        for (int i = 0; i < 4500; ++i) {
+            Move rm = static_cast<Move>(next_u64() & 0xFFFFU);
+            bool got = is_legal(pos, rm);
+            bool exp = in_legal(rm);
+            if (got != exp) {
+                std::cerr << "FAIL: is_legal fuzz mismatch move=0x" << std::hex << rm << std::dec
+                          << " got=" << got << " exp=" << exp << " on " << f << "\n";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace nekochess::movegen

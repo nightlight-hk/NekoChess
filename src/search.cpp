@@ -379,6 +379,183 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
     return best_score;
 }
 
+namespace {
+
+enum PickStage : int {
+    STAGE_TT = 0,
+    STAGE_GEN_NOISY,
+    STAGE_GOOD_NOISY,
+    STAGE_KILLER1,
+    STAGE_KILLER2,
+    STAGE_COUNTERMOVE,
+    STAGE_GEN_QUIETS,
+    STAGE_QUIETS,
+    STAGE_BAD_NOISY,
+    STAGE_EVASIONS_GEN,
+    STAGE_EVASIONS,
+    STAGE_DONE
+};
+
+struct MovePicker {
+    const Board& pos;
+    Move tt_move;
+    Move k1;
+    Move k2;
+    Move cm;
+    const int (*history)[SQUARE_NB][SQUARE_NB];
+    bool in_check;
+
+    PickStage stage;
+    movegen::MoveList list;
+    int scores[256];
+    int idx = 0;
+
+    Move bad_noisy[128];
+    int bad_count = 0;
+    int bad_idx = 0;
+
+    MovePicker(const Board& p, Move tt, Move killer1, Move killer2, Move counter,
+               const int (*hist)[SQUARE_NB][SQUARE_NB], bool chk)
+        : pos(p), tt_move(tt), k1(killer1), k2(killer2), cm(counter),
+          history(hist), in_check(chk), stage(STAGE_TT) {}
+
+    bool is_special_quiet(Move m) const {
+        return m == tt_move || m == k1 || m == k2 || m == cm;
+    }
+
+    Move next() {
+        while (stage != STAGE_DONE) {
+            switch (stage) {
+                case STAGE_TT:
+                    stage = in_check ? STAGE_EVASIONS_GEN : STAGE_GEN_NOISY;
+                    if (tt_move != MOVE_NONE && movegen::is_legal(pos, tt_move)) {
+                        return tt_move;
+                    }
+                    break;
+
+                case STAGE_EVASIONS_GEN:
+                    movegen::generate_noisy(pos, list);
+                    for (int i = 0; i < list.count; ++i) {
+                        Move m = list.moves[i];
+                        if (m == tt_move) {
+                            scores[i] = -2000000;
+                        } else if (is_capture(m) || is_promotion(m)) {
+                            PieceType victim = is_enpassant(m) ? PAWN : type_of(pos.piece_on(to_sq(m)));
+                            PieceType attacker = type_of(pos.piece_on(from_sq(m)));
+                            scores[i] = 100000 + MVV_VALUES[victim] * 16 - MVV_VALUES[attacker];
+                            if (is_promotion(m)) scores[i] += MVV_VALUES[promo_piece_type(m)] * 16;
+                        } else {
+                            scores[i] = history[pos.side_to_move()][from_sq(m)][to_sq(m)];
+                        }
+                    }
+                    idx = 0;
+                    stage = STAGE_EVASIONS;
+                    break;
+
+                case STAGE_EVASIONS:
+                    while (idx < list.count) {
+                        pick_next(list, scores, idx);
+                        Move m = list.moves[idx++];
+                        if (m != tt_move) return m;
+                    }
+                    stage = STAGE_DONE;
+                    break;
+
+                case STAGE_GEN_NOISY:
+                    movegen::generate_noisy(pos, list);
+                    for (int i = 0; i < list.count; ++i) {
+                        Move m = list.moves[i];
+                        if (m == tt_move) {
+                            scores[i] = -2000000;
+                        } else {
+                            PieceType victim = is_enpassant(m) ? PAWN : type_of(pos.piece_on(to_sq(m)));
+                            PieceType attacker = type_of(pos.piece_on(from_sq(m)));
+                            scores[i] = MVV_VALUES[victim] * 16 - MVV_VALUES[attacker];
+                            if (is_promotion(m)) scores[i] += MVV_VALUES[promo_piece_type(m)] * 16;
+                        }
+                    }
+                    idx = 0;
+                    stage = STAGE_GOOD_NOISY;
+                    break;
+
+                case STAGE_GOOD_NOISY:
+                    while (idx < list.count) {
+                        pick_next(list, scores, idx);
+                        Move m = list.moves[idx++];
+                        if (m == tt_move) continue;
+                        if (Searcher::see_ge(pos, m, 0)) return m;
+                        if (bad_count < 128) bad_noisy[bad_count++] = m;
+                    }
+                    stage = STAGE_KILLER1;
+                    break;
+
+                case STAGE_KILLER1:
+                    stage = STAGE_KILLER2;
+                    if (k1 != MOVE_NONE && k1 != tt_move &&
+                        !is_capture(k1) && !is_promotion(k1) &&
+                        movegen::is_legal(pos, k1)) {
+                        return k1;
+                    }
+                    break;
+
+                case STAGE_KILLER2:
+                    stage = STAGE_COUNTERMOVE;
+                    if (k2 != MOVE_NONE && k2 != tt_move && k2 != k1 &&
+                        !is_capture(k2) && !is_promotion(k2) &&
+                        movegen::is_legal(pos, k2)) {
+                        return k2;
+                    }
+                    break;
+
+                case STAGE_COUNTERMOVE:
+                    stage = STAGE_GEN_QUIETS;
+                    if (cm != MOVE_NONE && cm != tt_move && cm != k1 && cm != k2 &&
+                        !is_capture(cm) && !is_promotion(cm) &&
+                        movegen::is_legal(pos, cm)) {
+                        return cm;
+                    }
+                    break;
+
+                case STAGE_GEN_QUIETS:
+                    movegen::generate_quiets(pos, list);
+                    {
+                        Color stm = pos.side_to_move();
+                        for (int i = 0; i < list.count; ++i) {
+                            Move m = list.moves[i];
+                            scores[i] = history[stm][from_sq(m)][to_sq(m)];
+                        }
+                    }
+                    idx = 0;
+                    stage = STAGE_QUIETS;
+                    break;
+
+                case STAGE_QUIETS:
+                    while (idx < list.count) {
+                        pick_next(list, scores, idx);
+                        Move m = list.moves[idx++];
+                        if (!is_special_quiet(m)) return m;
+                    }
+                    bad_idx = 0;
+                    stage = STAGE_BAD_NOISY;
+                    break;
+
+                case STAGE_BAD_NOISY:
+                    if (bad_idx < bad_count) {
+                        return bad_noisy[bad_idx++];
+                    }
+                    stage = STAGE_DONE;
+                    break;
+
+                case STAGE_DONE:
+                    return MOVE_NONE;
+            }
+        }
+        return MOVE_NONE;
+    }
+};
+
+} // namespace
+
 int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null, bool verifying) {
     pv_length_[ply] = 0;
 
@@ -487,51 +664,45 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         --depth;
     }
 
-    movegen::MoveList list;
-    movegen::generate_legal(pos, list);
-
-    if (list.count == 0) {
-        return in_check ? (-SCORE_MATE + ply) : 0;
-    }
-
     Move prev_move = (ply > 0) ? move_stack_[ply - 1] : MOVE_NONE;
-    int scores[256];
-    for (int i = 0; i < list.count; ++i) {
-        scores[i] = score_move(pos, list.moves[i], tt_move, ply, prev_move);
-    }
+    Move k1 = (ply < MAX_PLY) ? killers_[ply][0] : MOVE_NONE;
+    Move k2 = (ply < MAX_PLY) ? killers_[ply][1] : MOVE_NONE;
+    Move cm = (prev_move != MOVE_NONE) ? countermoves_[~pos.side_to_move()][from_sq(prev_move)][to_sq(prev_move)] : MOVE_NONE;
+
+    MovePicker picker(pos, tt_move, k1, k2, cm, history_, in_check);
 
     int orig_alpha = alpha;
     int best_score = -SCORE_INFINITE;
     Move best_move = MOVE_NONE;
+    int legal_moves_seen = 0;
+    int moves_searched = 0;
     int quiets_tried = 0;
     Move quiet_moves[256];
     int quiet_count = 0;
 
-    for (int i = 0; i < list.count; ++i) {
-        pick_next(list, scores, i);
-        Move m = list.moves[i];
+    Move m;
+    while ((m = picker.next()) != MOVE_NONE) {
+        ++legal_moves_seen;
         bool noisy = is_capture(m) || is_promotion(m);
         const bool need_check = !noisy && !in_check &&
-            ((depth >= 3 && i >= (is_pv ? 4 : 3)) ||
+            ((depth >= 3 && moves_searched >= (is_pv ? 4 : 3)) ||
              (!is_root && !is_pv && best_score > SCORE_MATED_IN_MAX_PLY &&
               ((depth <= 4 && quiets_tried >= (5 + depth * depth)) ||
                (depth <= 2 && static_eval + 150 * depth <= alpha))));
         bool gives_chk = need_check && pos.gives_check(m);
 
-        // Conservative quiet pruning at low depth
+        // Conservative quiet pruning at low depth (never skips bad captures in STAGE_BAD_NOISY!)
         if (!is_root && !is_pv && !in_check && !gives_chk && !noisy &&
             best_score > SCORE_MATED_IN_MAX_PLY) {
-            // Late Move Pruning (LMP)
             if (depth <= 4 && quiets_tried >= (5 + depth * depth)) {
                 continue;
             }
-            // Futility Pruning
             if (depth <= 2 && static_eval + 150 * depth <= alpha) {
                 continue;
             }
         }
 
-        bool is_killer = (ply < MAX_PLY) && (m == killers_[ply][0] || m == killers_[ply][1]);
+        bool is_killer = (ply < MAX_PLY) && (m == k1 || m == k2);
 
         if (!try_count_node()) return 0;
         move_stack_[ply] = m;
@@ -539,14 +710,14 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         tt_.prefetch(pos.tt_key());
 
         int score;
-        if (i == 0) {
+        if (moves_searched == 0) {
             score = -alphabeta(pos, -beta, -alpha, depth - 1, ply + 1, false, true);
         } else {
             // Late Move Reductions (LMR)
             int r = 0;
-            if (depth >= 3 && i >= (is_pv ? 4 : 3) && !noisy && !in_check && !gives_chk) {
+            if (depth >= 3 && moves_searched >= (is_pv ? 4 : 3) && !noisy && !in_check && !gives_chk) {
                 int d_idx = std::min(depth, 63);
-                int m_idx = std::min(i, 63);
+                int m_idx = std::min(moves_searched, 63);
                 r = g_lmr_table[d_idx][m_idx];
                 if (is_pv) --r;
                 if (is_killer) --r;
@@ -572,6 +743,8 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         pos.unmake_move();
 
         if (is_stopped()) return 0;
+
+        ++moves_searched;
 
         if (score > best_score) {
             best_score = score;
@@ -606,6 +779,10 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             ++quiets_tried;
             quiet_moves[quiet_count++] = m;
         }
+    }
+
+    if (legal_moves_seen == 0) {
+        return in_check ? (-SCORE_MATE + ply) : 0;
     }
 
     Bound bound = (best_score >= beta) ? BOUND_LOWER :

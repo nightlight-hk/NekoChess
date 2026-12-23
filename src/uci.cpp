@@ -304,6 +304,14 @@ int run_selftest() {
         else std::cout << "PASS: movegen::has_legal_move differential check\n";
     }
 
+    // 6. Differential fuzz check for movegen::is_legal & noisy/quiet partition
+    if (!movegen::run_is_legal_selftest()) {
+        std::cerr << "FAIL: movegen::is_legal fuzz selftest\n";
+        ++failures;
+    } else {
+        std::cout << "PASS: movegen::is_legal & noisy/quiet partition (~50k fuzz moves)\n";
+    }
+
     if (failures == 0) {
         std::cout << "ALL SELFTESTS PASSED\n";
     } else {
