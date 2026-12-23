@@ -6,6 +6,7 @@
 #include "tt.h"
 #include "types.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -23,6 +24,10 @@ struct SearchInfo {
     uint64_t nodes = 0;
     int64_t elapsed_ms = 0;
     bool from_book = false;
+};
+
+struct ContHistTable {
+    int16_t table[PIECE_NB][SQUARE_NB][PIECE_NB][SQUARE_NB];
 };
 
 class Searcher {
@@ -49,14 +54,17 @@ public:
     static void init_tables();
 
 private:
-    int alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null, bool verifying = false);
+    int alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
+                  bool cutnode, bool allow_null, bool verifying = false,
+                  Move excluded_move = MOVE_NONE);
     int qsearch(Board& pos, int alpha, int beta, int ply);
     void check_time();
     bool is_stopped() const { return internal_stop_ || external_stop_.load(std::memory_order_relaxed); }
     bool try_count_node();
 
-    int score_move(const Board& pos, Move m, Move tt_move, int ply, Move prev_move) const;
-    void update_quiet_history(Color stm, Move m, int bonus);
+    void update_quiet_history(Color stm, Move m, Piece p, int ply, int bonus);
+    void update_capture_history(Piece attacker, Square to, PieceType victim, int bonus);
+    int get_quiet_history(Color stm, Move m, Piece p, int ply) const;
     void update_pv(int ply, Move m);
     void print_info(const Board& pos, int depth, int score, int bound_flag);
 
@@ -64,6 +72,7 @@ private:
     TimeManager time_mgr_;
     book::PolyglotBook book_;
     std::unique_ptr<nnue::State> nnue_state_;
+    std::unique_ptr<ContHistTable> conthist_;
 
     std::atomic<bool> external_stop_{ false };
     std::mutex stop_mtx_;
@@ -72,6 +81,7 @@ private:
     uint64_t nodes_ = 0;
     int seldepth_ = 0;
     int nmp_min_ply_ = 0;
+    int root_depth_ = 0;
     int move_overhead_ms_ = 15;
     bool own_book_ = false;
     bool print_uci_ = true;
@@ -80,7 +90,10 @@ private:
     Move killers_[MAX_PLY][2];
     Move countermoves_[COLOR_NB][SQUARE_NB][SQUARE_NB];
     int history_[COLOR_NB][SQUARE_NB][SQUARE_NB];
+    int16_t caphist_[PIECE_NB][SQUARE_NB][PIECE_TYPE_NB];
     Move move_stack_[MAX_PLY];
+    Piece piece_stack_[MAX_PLY];
+    int eval_stack_[MAX_PLY];
 
     // Triangular PV table
     Move pv_table_[MAX_PLY][MAX_PLY];
