@@ -326,8 +326,8 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
             if (!see_ge(pos, m, 0)) continue;
         }
 
-        tt_.prefetch(pos.hash()); // warm cache
         pos.make_move(m);
+        tt_.prefetch(pos.hash());
         ++nodes_;
         int score = -qsearch(pos, -beta, -alpha, ply + 1);
         pos.unmake_move();
@@ -350,7 +350,7 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
     return best_score;
 }
 
-int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null) {
+int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null, bool verifying) {
     pv_length_[ply] = 0;
 
     if ((nodes_ & 2047ULL) == 0) {
@@ -408,8 +408,8 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
                                                                 : eval::evaluate(pos);
     }
 
-    // Pruning techniques (non-PV, not in check, away from mate bounds)
-    if (!is_pv && !in_check && std::abs(beta) < SCORE_MATE_IN_MAX_PLY) {
+    // Pruning techniques (non-PV, not in check, not verifying NMP, away from mate bounds)
+    if (!is_pv && !in_check && !verifying && std::abs(beta) < SCORE_MATE_IN_MAX_PLY) {
         // Reverse Futility Pruning (RFP)
         if (depth <= 7 && static_eval - 85 * depth >= beta) {
             return static_eval;
@@ -421,12 +421,20 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             move_stack_[ply] = MOVE_NONE;
             pos.make_null_move();
             ++nodes_;
-            int score = -alphabeta(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cutnode, false);
+            int score = -alphabeta(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cutnode, false, false);
             pos.unmake_null_move();
 
             if (stop_flag_.load(std::memory_order_relaxed)) return 0;
             if (score >= beta) {
-                return (score >= SCORE_MATE_IN_MAX_PLY) ? beta : score;
+                if (depth >= 10) {
+                    int v = alphabeta(pos, beta - 1, beta, std::max(2, depth - r), ply, cutnode, false, true);
+                    if (stop_flag_.load(std::memory_order_relaxed)) return 0;
+                    if (v >= beta) {
+                        return (score >= SCORE_MATE_IN_MAX_PLY) ? beta : score;
+                    }
+                } else {
+                    return (score >= SCORE_MATE_IN_MAX_PLY) ? beta : score;
+                }
             }
         }
     }
@@ -499,7 +507,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
                 if (is_pv) --r;
                 if (is_killer) --r;
                 int hist = history_[~pos.side_to_move()][from_sq(m)][to_sq(m)];
-                r -= hist / 4096;
+                r -= hist / 8192;
                 r = std::clamp(r, 0, depth - 2);
             }
 

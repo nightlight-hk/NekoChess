@@ -44,7 +44,7 @@ public:
     static void init_tables();
 
 private:
-    int alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null);
+    int alphabeta(Board& pos, int alpha, int beta, int depth, int ply, bool cutnode, bool allow_null, bool verifying = false);
     int qsearch(Board& pos, int alpha, int beta, int ply);
     void check_time();
 
