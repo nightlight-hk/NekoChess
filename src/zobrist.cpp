@@ -3,8 +3,9 @@
 namespace nekochess::zobrist {
 
 Key PSQ[PIECE_NB][SQUARE_NB];
-Key CASTLING[16];
+Key CASTLE_ROOK_FILE[4][8];
 Key EP_FILE[8];
+Key HALFMOVE[101];
 Key SIDE;
 
 namespace {
@@ -25,11 +26,16 @@ void init() {
             PSQ[p][sq] = splitmix64(seed);
         }
     }
-    for (int c = 0; c < 16; ++c) {
-        CASTLING[c] = splitmix64(seed);
+    for (int r = 0; r < 4; ++r) {
+        for (int f = 0; f < 8; ++f) {
+            CASTLE_ROOK_FILE[r][f] = splitmix64(seed);
+        }
     }
     for (int f = 0; f < 8; ++f) {
         EP_FILE[f] = splitmix64(seed);
+    }
+    for (int h = 0; h <= 100; ++h) {
+        HALFMOVE[h] = splitmix64(seed);
     }
     SIDE = splitmix64(seed);
 }

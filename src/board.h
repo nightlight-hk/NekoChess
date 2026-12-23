@@ -6,6 +6,7 @@
 #include <array>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nekochess {
 
@@ -13,7 +14,6 @@ namespace nnue {
 struct State;
 }
 
-constexpr int MAX_GAME_PLY = 1024;
 constexpr const char* STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 struct UndoInfo {
@@ -23,8 +23,10 @@ struct UndoInfo {
     Square captured_sq = SQ_NONE;
     uint8_t castling_rights = CASTLE_NONE;
     Square ep_sq = SQ_NONE;
+    bool ep_hashed = false;
     int halfmove_clock = 0;
     int fullmove_number = 1;
+    int plies_from_null = 0;
     Key hash = 0;
     int mg[COLOR_NB] = { 0, 0 };
     int eg[COLOR_NB] = { 0, 0 };
@@ -62,6 +64,8 @@ public:
     int halfmove_clock() const { return halfmove_clock_; }
     int fullmove_number() const { return fullmove_number_; }
     Key hash() const { return hash_; }
+    Key tt_key() const;
+    bool has_legal_ep() const;
     bool is_chess960() const { return chess960_; }
     void set_chess960(bool c960) { chess960_ = c960; }
 
@@ -99,7 +103,7 @@ public:
     nnue::State* nnue_state() { return nnue_state_; }
     const nnue::State* nnue_state() const { return nnue_state_; }
 
-    int undo_count() const { return undo_top_; }
+    int undo_count() const { return static_cast<int>(undo_stack_.size()); }
 
     static constexpr int right_index(CastlingRight cr) {
         switch (cr) {
@@ -116,6 +120,7 @@ private:
     void put_piece(Piece p, Square sq);
     void remove_piece(Square sq);
     void update_castling_masks();
+    Key castling_hash() const;
 
     Bitboard pieces_bb_[PIECE_TYPE_NB] = {};
     Bitboard color_bb_[COLOR_NB] = {};
@@ -127,8 +132,10 @@ private:
     Square castle_rook_sq_[4] = { SQ_NONE, SQ_NONE, SQ_NONE, SQ_NONE }; // WK, WQ, BK, BQ
     uint8_t castling_rights_mask_[SQUARE_NB];
     Square ep_sq_ = SQ_NONE;
+    bool ep_hashed_ = false;
     int halfmove_clock_ = 0;
     int fullmove_number_ = 1;
+    int plies_from_null_ = 0;
     bool chess960_ = false;
     Key hash_ = 0;
 
@@ -136,8 +143,7 @@ private:
     int eg_[COLOR_NB] = { 0, 0 };
     int phase_ = 0;
 
-    UndoInfo undo_stack_[MAX_GAME_PLY];
-    int undo_top_ = 0;
+    std::vector<UndoInfo> undo_stack_;
 
     nnue::State* nnue_state_ = nullptr;
 };
