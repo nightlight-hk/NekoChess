@@ -1,6 +1,7 @@
 #include "time_manager.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace nekochess {
 
@@ -49,12 +50,18 @@ int64_t TimeManager::elapsed_ms() const {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count();
 }
 
+int64_t TimeManager::remaining_hard_ms() const {
+    if (unlimited_) return std::numeric_limits<int64_t>::max();
+    return hard_limit_ms_ - elapsed_ms();
+}
+
 bool TimeManager::should_stop_hard() const {
     if (unlimited_) return false;
     return elapsed_ms() >= hard_limit_ms_;
 }
 
-bool TimeManager::should_stop_soft(int depth, bool best_move_changed, int stable_depths, int score_drop) const {
+bool TimeManager::should_stop_soft(int depth, bool best_move_changed, int stable_depths, int score_drop,
+                                   double best_move_node_share) const {
     if (unlimited_) return false;
     if (!clock_mode_) return elapsed_ms() >= soft_limit_ms_;
 
@@ -64,6 +71,14 @@ bool TimeManager::should_stop_soft(int depth, bool best_move_changed, int stable
             adjusted = std::min(hard_limit_ms_, (soft_limit_ms_ * 3) / 2);
         } else if (stable_depths >= 4) {
             adjusted = std::max<int64_t>(1, (soft_limit_ms_ * 3) / 4);
+        }
+
+        if (best_move_node_share > 0.0) {
+            if (best_move_node_share >= 0.75 && !best_move_changed && score_drop < 20) {
+                adjusted = std::max<int64_t>(1, (adjusted * 4) / 5);
+            } else if (best_move_node_share < 0.35) {
+                adjusted = std::min(hard_limit_ms_, (adjusted * 5) / 4);
+            }
         }
     }
     return elapsed_ms() >= adjusted;

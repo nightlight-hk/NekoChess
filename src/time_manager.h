@@ -31,8 +31,10 @@ public:
     int64_t elapsed_ms() const;
 
     bool should_stop_hard() const;
-    bool should_stop_soft(int depth, bool best_move_changed, int stable_depths, int score_drop) const;
+    bool should_stop_soft(int depth, bool best_move_changed, int stable_depths, int score_drop,
+                          double best_move_node_share = 0.0) const;
 
+    int64_t remaining_hard_ms() const;
     bool is_clock_mode() const { return clock_mode_; }
     int64_t soft_limit_ms() const { return soft_limit_ms_; }
     int64_t hard_limit_ms() const { return hard_limit_ms_; }

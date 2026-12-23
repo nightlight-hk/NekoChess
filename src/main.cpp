@@ -22,7 +22,8 @@ int main(int argc, char* argv[]) {
             return nekochess::uci::run_selftest();
         } else if (arg == "--bench") {
             int depth = (argc >= 3) ? std::atoi(argv[2]) : 11;
-            nekochess::uci::run_bench(depth);
+            int threads = (argc >= 4) ? std::atoi(argv[3]) : 1;
+            nekochess::uci::run_bench(depth, threads);
             return 0;
         } else if (arg == "--perft" && argc >= 3) {
             int depth = std::atoi(argv[2]);

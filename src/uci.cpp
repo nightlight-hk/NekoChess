@@ -117,6 +117,11 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
             int mb = std::stoi(value);
             searcher.set_hash_mb(static_cast<size_t>(std::max(1, mb)));
         } catch (...) {}
+    } else if (lname == "threads") {
+        try {
+            int t = std::stoi(value);
+            searcher.set_threads(t);
+        } catch (...) {}
     } else if (lname == "uci_chess960") {
         g_chess960 = (lower(value) == "true");
         pos.set_chess960(g_chess960);
@@ -152,7 +157,7 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
 
 } // namespace
 
-void run_bench(int depth) {
+void run_bench(int depth, int threads) {
     static const char* BENCH_FENS[] = {
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -168,6 +173,7 @@ void run_bench(int depth) {
 
     Searcher searcher;
     searcher.set_hash_mb(64);
+    searcher.set_threads(threads);
     Board pos;
     SearchLimits limits;
     limits.depth = depth;
@@ -186,7 +192,7 @@ void run_bench(int depth) {
     int64_t ms = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     uint64_t nps = (total_nodes * 1000ULL) / static_cast<uint64_t>(ms);
 
-    std::cout << "Bench depth " << depth << ": "
+    std::cout << "Bench depth " << depth << " (" << threads << "T): "
               << total_nodes << " nodes "
               << ms << " ms "
               << nps << " nps\n" << std::flush;
@@ -336,6 +342,7 @@ void loop() {
             std::cout << "id name NekoChess\n"
                       << "id author NightCat\n"
                       << "option name Hash type spin default 64 min 1 max 4096\n"
+                      << "option name Threads type spin default 1 min 1 max 256\n"
                       << "option name UCI_Chess960 type check default false\n"
                       << "option name OwnBook type check default false\n"
                       << "option name BookFile type string default <empty>\n"
@@ -398,8 +405,9 @@ void loop() {
         } else if (cmd == "bench") {
             join_search(search_thread, searcher);
             int depth = 11;
-            iss >> depth;
-            run_bench(depth);
+            int threads = 1;
+            iss >> depth >> threads;
+            run_bench(depth, threads);
         } else if (cmd == "selftest") {
             join_search(search_thread, searcher);
             run_selftest();
