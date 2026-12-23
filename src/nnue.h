@@ -20,6 +20,21 @@ constexpr int QA             = 255;
 constexpr int QB             = 64;
 constexpr int EVAL_SCALE     = 400;
 
+constexpr uint32_t FORMAT_VERSION = 1;
+
+struct FileHeader {
+    char magic[4]; // {'N', 'E', 'K', 'O'}
+    uint32_t version;
+    uint32_t input_size;
+    uint32_t king_buckets;
+    uint32_t hidden_size;
+    uint32_t output_buckets;
+    int32_t qa;
+    int32_t qb;
+    int32_t eval_scale;
+    uint32_t reserved;
+};
+
 // 10 horizontally mirrored king input buckets (relative to side's own perspective, A1=0..H8=63)
 // Files e-h mirror onto a-d.
 inline constexpr int KING_BUCKET[SQUARE_NB] = {
@@ -43,9 +58,20 @@ struct Network {
     int16_t output_bias[OUTPUT_BUCKETS];
 };
 
+struct DirtyPiece {
+    uint8_t rem_count = 0;
+    uint8_t add_count = 0;
+    Piece rem_p[2] = { NO_PIECE, NO_PIECE };
+    Piece add_p[2] = { NO_PIECE, NO_PIECE };
+    Square rem_sq[2] = { SQ_NONE, SQ_NONE };
+    Square add_sq[2] = { SQ_NONE, SQ_NONE };
+    Square king_sq[COLOR_NB] = { SQ_NONE, SQ_NONE };
+};
+
 struct alignas(64) Accumulator {
     int16_t values[COLOR_NB][HIDDEN_SIZE];
     bool computed[COLOR_NB] = { false, false };
+    DirtyPiece dirty;
 };
 
 struct FinnyEntry {
@@ -66,10 +92,9 @@ struct State {
     FinnyTable finny;
 
     void reset(const Board& pos, const Network& net);
-    void push();
+    void push_lazy(const DirtyPiece& dp);
     void pop();
-    void add_piece(const Network& net, Color perspective, Square king_sq, Piece p, Square sq);
-    void remove_piece(const Network& net, Color perspective, Square king_sq, Piece p, Square sq);
+    void ensure_computed(const Network& net, Color perspective, const Board& pos);
     void refresh_perspective(const Network& net, Color perspective, Square king_sq,
                              const Bitboard pieces_bb[PIECE_TYPE_NB],
                              const Bitboard color_bb[COLOR_NB]);
@@ -98,21 +123,27 @@ inline int output_bucket(int piece_count) {
 }
 
 bool load(const std::string& path);
+bool save(const std::string& path, const Network& net);
 void unload();
 bool is_loaded();
 const Network* current_network();
+const char* active_simd_backend();
 
 int evaluate(const Board& pos);
 int forward_scalar(const int16_t stm_acc[HIDDEN_SIZE],
                    const int16_t ntm_acc[HIDDEN_SIZE],
                    const int16_t out_weights[2 * HIDDEN_SIZE],
                    int16_t out_bias);
+int forward_sse2(const int16_t stm_acc[HIDDEN_SIZE],
+                 const int16_t ntm_acc[HIDDEN_SIZE],
+                 const int16_t out_weights[2 * HIDDEN_SIZE],
+                 int16_t out_bias);
 int forward_avx2(const int16_t stm_acc[HIDDEN_SIZE],
                  const int16_t ntm_acc[HIDDEN_SIZE],
                  const int16_t out_weights[2 * HIDDEN_SIZE],
                  int16_t out_bias);
 
-// Runs unit tests on AVX2 SCReLU overflow safety and incremental/Finny equivalence.
+// Runs unit tests on SIMD SCReLU overflow safety, versioned format, and lazy/Finny equivalence.
 bool run_selftest();
 
 } // namespace nekochess::nnue

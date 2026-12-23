@@ -388,10 +388,7 @@ void Board::make_move(Move m) {
     UndoInfo& saved = undo_stack_.back();
 
     const bool do_nnue = (nnue_state_ != nullptr && nnue::is_loaded());
-    const nnue::Network* net = do_nnue ? nnue::current_network() : nullptr;
-    Square prev_wk = king_sq_[WHITE];
-    Square prev_bk = king_sq_[BLACK];
-    if (do_nnue) nnue_state_->push();
+    nnue::DirtyPiece dp;
 
     // Clear old EP and castling hashes
     if (ep_hashed_) {
@@ -405,12 +402,20 @@ void Board::make_move(Move m) {
     ++plies_from_null_;
     if (type_of(moved) == PAWN) halfmove_clock_ = 0;
 
-    // Lambda to track NNUE deltas only when not needing refresh later
-    struct Delta { Piece p; Square sq; bool add; };
-    Delta deltas[4];
-    int delta_count = 0;
-    auto nnue_rem = [&](Piece p, Square sq) { if (do_nnue) deltas[delta_count++] = { p, sq, false }; };
-    auto nnue_add = [&](Piece p, Square sq) { if (do_nnue) deltas[delta_count++] = { p, sq, true }; };
+    auto nnue_rem = [&](Piece p, Square sq) {
+        if (do_nnue) {
+            dp.rem_p[dp.rem_count] = p;
+            dp.rem_sq[dp.rem_count] = sq;
+            ++dp.rem_count;
+        }
+    };
+    auto nnue_add = [&](Piece p, Square sq) {
+        if (do_nnue) {
+            dp.add_p[dp.add_count] = p;
+            dp.add_sq[dp.add_count] = sq;
+            ++dp.add_count;
+        }
+    };
 
     if (flag == FLAG_CASTLE) {
         // Internal castling encoding: from = king_sq, to = rook_sq
@@ -481,24 +486,11 @@ void Board::make_move(Move m) {
         hash_ ^= zobrist::EP_FILE[file_of(ep_sq_)];
     }
 
-    // Apply NNUE updates or Finny refreshes
+    // Queue lazy NNUE dirty piece (~24 bytes, zero memcpy until eval() is actually called)
     if (do_nnue) {
-        auto update_persp = [&](Color persp, Square old_k, Square new_k) {
-            Square old_rel = relative_square(persp, old_k);
-            Square new_rel = relative_square(persp, new_k);
-            bool old_mir = file_of(old_rel) >= 4;
-            bool new_mir = file_of(new_rel) >= 4;
-            if (old_mir != new_mir || nnue::KING_BUCKET[old_rel] != nnue::KING_BUCKET[new_rel]) {
-                nnue_state_->refresh_perspective(*net, persp, new_k, pieces_bb_, color_bb_);
-            } else {
-                for (int i = 0; i < delta_count; ++i) {
-                    if (deltas[i].add) nnue_state_->add_piece(*net, persp, new_k, deltas[i].p, deltas[i].sq);
-                    else               nnue_state_->remove_piece(*net, persp, new_k, deltas[i].p, deltas[i].sq);
-                }
-            }
-        };
-        update_persp(WHITE, prev_wk, king_sq_[WHITE]);
-        update_persp(BLACK, prev_bk, king_sq_[BLACK]);
+        dp.king_sq[WHITE] = king_sq_[WHITE];
+        dp.king_sq[BLACK] = king_sq_[BLACK];
+        nnue_state_->push_lazy(dp);
     }
 
     assert(verify_consistency());
