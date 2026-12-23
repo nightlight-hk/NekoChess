@@ -192,10 +192,8 @@ int evaluate_pesto(const Board& pos) {
 }
 
 int evaluate(const Board& pos) {
-    if (nnue::is_loaded()) {
-        return nnue::evaluate(pos);
-    }
-    return evaluate_pesto(pos);
+    int raw = nnue::is_loaded() ? nnue::evaluate(pos) : evaluate_pesto(pos);
+    return std::clamp(raw, SCORE_MATED_IN_MAX_PLY + 1, SCORE_MATE_IN_MAX_PLY - 1);
 }
 
 } // namespace nekochess::eval

@@ -1,6 +1,7 @@
 #include "search.h"
 #include "eval.h"
 #include "movegen.h"
+#include "nnue.h"
 
 #include <algorithm>
 #include <cmath>
@@ -81,9 +82,11 @@ void Searcher::init_tables() {
     }
 }
 
-Searcher::Searcher() {
+Searcher::Searcher() : nnue_state_(std::make_unique<nnue::State>()) {
     clear();
 }
+
+Searcher::~Searcher() = default;
 
 void Searcher::clear() {
     tt_.clear();
@@ -611,6 +614,22 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     print_uci_ = print_uci;
     time_mgr_.start(limits, pos.side_to_move(), move_overhead_ms_);
     tt_.new_search();
+
+    // Attach and reset worker-owned NNUE accumulator state at the root (top = 0)
+    struct NnueScopeGuard {
+        Board& b;
+        nnue::State* prev;
+        NnueScopeGuard(Board& board, nnue::State* worker_state)
+            : b(board), prev(board.nnue_state()) {
+            if (nnue::is_loaded() && worker_state != nullptr) {
+                worker_state->reset(b, *nnue::current_network());
+                b.attach_nnue(worker_state);
+            } else {
+                b.attach_nnue(nullptr);
+            }
+        }
+        ~NnueScopeGuard() { b.attach_nnue(prev); }
+    } nnue_guard(pos, nnue_state_.get());
 
     // Polyglot opening book probe (0 ms reply for moves 1-8; disabled for node-limited label searches)
     if (own_book_ && book_.is_loaded() && !limits.infinite && limits.depth == 0 &&

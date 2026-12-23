@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -34,13 +35,19 @@ void FinnyTable::reset(const Network& net) {
 }
 
 void State::push() {
-    assert(top + 1 < MAX_PLY + 8);
+    if (top + 1 >= MAX_PLY + 8) {
+        std::cerr << "FATAL: NNUE accumulator stack overflow (top=" << top << ")\n";
+        std::abort();
+    }
     stack[top + 1] = stack[top];
     ++top;
 }
 
 void State::pop() {
-    assert(top > 0);
+    if (top <= 0) {
+        std::cerr << "FATAL: NNUE accumulator stack underflow\n";
+        std::abort();
+    }
     --top;
 }
 
@@ -176,6 +183,13 @@ bool load(const std::string& path) {
     auto net = std::make_unique<Network>();
     in.read(reinterpret_cast<char*>(net.get()), sizeof(Network));
     if (!in) return false;
+    // Enforce output weight bound required for overflow-safe SCReLU int16 multiplication
+    for (int b = 0; b < OUTPUT_BUCKETS; ++b) {
+        for (int i = 0; i < 2 * HIDDEN_SIZE; ++i) {
+            int16_t w = net->output_weights[b][i];
+            if (w < -128 || w > 128) return false;
+        }
+    }
     g_network = std::move(net);
     return true;
 }
@@ -240,13 +254,11 @@ int forward_avx2(const int16_t stm_acc[HIDDEN_SIZE],
     accumulate_half(stm_acc, out_weights);
     accumulate_half(ntm_acc, out_weights + HIDDEN_SIZE);
 
-    // Horizontal sum of 8 x int32
-    __m128i low  = _mm256_castsi256_si128(v_sum);
-    __m128i high = _mm256_extracti128_si256(v_sum, 1);
-    __m128i s128 = _mm_add_epi32(low, high);
-    s128 = _mm_add_epi32(s128, _mm_srli_si128(s128, 8));
-    s128 = _mm_add_epi32(s128, _mm_srli_si128(s128, 4));
-    int64_t sum = _mm_cvtsi128_si32(s128);
+    // Horizontal sum widened to int64 so 8 * 256 * 255^2 * 128 cannot overflow int32
+    alignas(32) int32_t lanes[8];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v_sum);
+    int64_t sum = 0;
+    for (int32_t x : lanes) sum += x;
 
     int64_t output = sum / QA;
     output += static_cast<int64_t>(out_bias);
@@ -311,6 +323,20 @@ bool run_selftest() {
         return false;
     }
 
+    // 1b. Uniform-weight overflow check (all 2048 activations = 255)
+    std::fill_n(stm_acc, HIDDEN_SIZE, static_cast<int16_t>(255));
+    std::fill_n(ntm_acc, HIDDEN_SIZE, static_cast<int16_t>(255));
+    for (int uw : { 128, -128, 17, -17 }) {
+        std::fill_n(weights, 2 * HIDDEN_SIZE, static_cast<int16_t>(uw));
+        int s = forward_scalar(stm_acc, ntm_acc, weights, 0);
+        int a = forward_avx2(stm_acc, ntm_acc, weights, 0);
+        if (s != a) {
+            std::cerr << "NNUE selftest FAIL: uniform weight " << uw
+                      << " scalar=" << s << " avx2=" << a << "\n";
+            return false;
+        }
+    }
+
     // 2. Test random weights in [-128, 128]
     for (int t = 0; t < 16; ++t) {
         for (int i = 0; i < HIDDEN_SIZE; ++i) {
@@ -325,8 +351,16 @@ bool run_selftest() {
         }
     }
 
-    // 3. Test incremental updates + Finny king bucket & mirror refreshes on real moves (including EP, promo, Chess960 castle)
-    g_network = std::move(net);
+    // 3. Test incremental updates + Finny king bucket & mirror refreshes on real moves
+    // Save and restore any live network so selftest never destroys loaded weights.
+    struct NetGuard {
+        std::unique_ptr<Network> saved;
+        explicit NetGuard(std::unique_ptr<Network> test_net) : saved(std::move(g_network)) {
+            g_network = std::move(test_net);
+        }
+        ~NetGuard() { g_network = std::move(saved); }
+    } guard(std::move(net));
+
     State state;
     Board pos;
     pos.attach_nnue(&state);
@@ -346,57 +380,68 @@ bool run_selftest() {
 
     // Standard opening + castling + bishop check + king move (tests mirror & bucket refresh)
     pos.set_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", false);
-    if (!verify_pos("kiwipete_init")) { g_network.reset(); return false; }
+    if (!verify_pos("kiwipete_init")) return false;
     const char* kiwi_moves[] = { "e1g1", "e8c8", "e2a6", "c8b8" };
     for (const char* ms : kiwi_moves) {
         Move m = pos.uci_to_move(ms);
-        if (m == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: bad move " << ms << "\n"; g_network.reset(); return false; }
+        if (m == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: bad move " << ms << "\n"; return false; }
         pos.make_move(m);
-        if (!verify_pos(ms)) { g_network.reset(); return false; }
+        if (!verify_pos(ms)) return false;
     }
     for (int i = 0; i < 4; ++i) {
         pos.unmake_move();
-        if (!verify_pos("kiwi_unmake")) { g_network.reset(); return false; }
+        if (!verify_pos("kiwi_unmake")) return false;
     }
 
-    // Chess960 castling + promo + EP
-    pos.set_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", true);
-    if (!verify_pos("pos4_init")) { g_network.reset(); return false; }
+    // Legal quiet promotion test
+    pos.set_fen("7k/P7/8/8/8/8/8/K7 w - - 0 1", false);
+    if (!verify_pos("promo_init")) return false;
     Move pm = pos.uci_to_move("a7a8q");
-    if (pm != MOVE_NONE) {
-        pos.make_move(pm);
-        if (!verify_pos("promo")) { g_network.reset(); return false; }
-        pos.unmake_move();
-        if (!verify_pos("promo_unmake")) { g_network.reset(); return false; }
-    }
+    if (pm == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: a7a8q illegal\n"; return false; }
+    pos.make_move(pm);
+    if (!verify_pos("promo")) return false;
+    pos.unmake_move();
+    if (!verify_pos("promo_unmake")) return false;
+
+    // Capture promotion test
+    pos.set_fen("1r5k/P7/8/8/8/8/8/K7 w - - 0 1", false);
+    if (!verify_pos("cap_promo_init")) return false;
+    Move cpm = pos.uci_to_move("a7b8q");
+    if (cpm == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: a7b8q illegal\n"; return false; }
+    pos.make_move(cpm);
+    if (!verify_pos("cap_promo")) return false;
+    pos.unmake_move();
+    if (!verify_pos("cap_promo_unmake")) return false;
 
     // EP test
     pos.set_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3", false);
     Move ep = pos.uci_to_move("e5f6");
-    if (ep != MOVE_NONE) {
-        pos.make_move(ep);
-        if (!verify_pos("ep")) { g_network.reset(); return false; }
-        pos.unmake_move();
-        if (!verify_pos("ep_unmake")) { g_network.reset(); return false; }
-    }
+    if (ep == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: e5f6 illegal\n"; return false; }
+    pos.make_move(ep);
+    if (!verify_pos("ep")) return false;
+    pos.unmake_move();
+    if (!verify_pos("ep_unmake")) return false;
 
     // Chess960 castling KxR where king crosses mirror line (d1 -> g1)
     pos.set_fen("r2k3r/8/8/8/8/8/8/R2K3R w AHah - 0 1", true);
     Move c960 = pos.uci_to_move("d1h1");
-    if (c960 != MOVE_NONE) {
-        pos.make_move(c960);
-        if (!verify_pos("c960_castle_wk")) { g_network.reset(); return false; }
-        Move c960b = pos.uci_to_move("d8a8");
-        if (c960b != MOVE_NONE) {
-            pos.make_move(c960b);
-            if (!verify_pos("c960_castle_bq")) { g_network.reset(); return false; }
-            pos.unmake_move();
-        }
-        pos.unmake_move();
-        if (!verify_pos("c960_unmake")) { g_network.reset(); return false; }
-    }
+    if (c960 == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: d1h1 illegal\n"; return false; }
+    pos.make_move(c960);
+    if (!verify_pos("c960_castle_wk")) return false;
+    Move c960b = pos.uci_to_move("d8a8");
+    if (c960b == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: d8a8 illegal\n"; return false; }
+    pos.make_move(c960b);
+    if (!verify_pos("c960_castle_bq")) return false;
+    pos.unmake_move();
+    pos.unmake_move();
+    if (!verify_pos("c960_unmake")) return false;
 
-    g_network.reset();
+    // Null move + unmake equivalence
+    pos.make_null_move();
+    if (!verify_pos("null")) return false;
+    pos.unmake_null_move();
+    if (!verify_pos("null_unmake")) return false;
+
     return true;
 }
 

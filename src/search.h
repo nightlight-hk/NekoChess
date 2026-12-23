@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -27,6 +28,7 @@ struct SearchInfo {
 class Searcher {
 public:
     Searcher();
+    ~Searcher();
 
     void set_hash_mb(size_t mb) { tt_.resize(mb); }
     void clear();
@@ -61,6 +63,7 @@ private:
     TranspositionTable tt_;
     TimeManager time_mgr_;
     book::PolyglotBook book_;
+    std::unique_ptr<nnue::State> nnue_state_;
 
     std::atomic<bool> external_stop_{ false };
     std::mutex stop_mtx_;

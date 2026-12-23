@@ -21,7 +21,16 @@ namespace nekochess::uci {
 namespace {
 
 bool g_chess960 = false;
-nnue::State g_nnue_state;
+
+int evaluate_detached(Board pos) {
+    if (nnue::is_loaded()) {
+        nnue::State st;
+        st.reset(pos, *nnue::current_network());
+        pos.attach_nnue(&st);
+        return eval::evaluate(pos);
+    }
+    return eval::evaluate(pos);
+}
 
 void join_search(std::thread& t, Searcher& searcher) {
     if (t.joinable()) {
@@ -130,11 +139,12 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
     } else if (lname == "evalfile") {
         if (value.empty() || value == "<empty>") {
             nnue::unload();
+            searcher.clear();
             std::cout << "info string Unloaded NNUE, using PeSTO eval\n" << std::flush;
         } else if (!nnue::load(value)) {
             std::cout << "info string Failed to load NNUE: " << value << "\n" << std::flush;
         } else {
-            g_nnue_state.reset(pos, *nnue::current_network());
+            searcher.clear();
             std::cout << "info string Loaded NNUE: " << value << "\n" << std::flush;
         }
     }
@@ -260,6 +270,32 @@ int run_selftest() {
         std::cout << "PASS: Kiwipete perft(3) == 97862 (hash/eval consistency verified in debug)\n";
     }
 
+    // 5. Differential check for short-circuit movegen::has_legal_move
+    {
+        const char* fens[] = {
+            STARTPOS_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/1K6/8/8/8/8/2Q5/k7 b - - 1 1",           // stalemate
+            "7k/6Q1/5K2/8/8/8/8/8 b - - 0 1",            // checkmate
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", // EP/pin
+            "7k/8/8/8/8/8/8/rRK2R2 w BF - 0 1",          // Chess960 pinned rook
+            "k7/8/8/8/8/8/8/4KR1R w F - 0 1",            // Chess960
+        };
+        bool hlm_ok = true;
+        for (const char* f : fens) {
+            Board t;
+            t.set_fen(f, true);
+            movegen::MoveList ml;
+            movegen::generate_legal(t, ml);
+            if (movegen::has_legal_move(t) != (ml.count > 0)) {
+                std::cerr << "FAIL: has_legal_move mismatch on " << f << "\n";
+                hlm_ok = false;
+            }
+        }
+        if (!hlm_ok) ++failures;
+        else std::cout << "PASS: movegen::has_legal_move differential check\n";
+    }
+
     if (failures == 0) {
         std::cout << "ALL SELFTESTS PASSED\n";
     } else {
@@ -269,8 +305,7 @@ int run_selftest() {
 }
 
 void loop() {
-    Board pos;
-    pos.attach_nnue(&g_nnue_state);
+    Board pos; // Detached during game replay; worker owns and resets its own nnue::State
     Searcher searcher;
     std::thread search_thread;
 
@@ -334,9 +369,10 @@ void loop() {
             join_search(search_thread, searcher);
             std::cout << pos.pretty()
                       << "Polyglot: 0x" << std::hex << book::polyglot_hash(pos) << std::dec << "\n"
-                      << "Eval: " << eval::evaluate(pos) << " cp\n" << std::flush;
+                      << "Eval: " << evaluate_detached(pos) << " cp\n" << std::flush;
         } else if (cmd == "eval") {
-            std::cout << eval::evaluate(pos) << " cp\n" << std::flush;
+            join_search(search_thread, searcher);
+            std::cout << evaluate_detached(pos) << " cp\n" << std::flush;
         } else if (cmd == "perft") {
             join_search(search_thread, searcher);
             int depth = 1;
