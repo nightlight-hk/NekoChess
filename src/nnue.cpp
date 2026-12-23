@@ -347,7 +347,7 @@ bool run_selftest() {
     // Standard opening + king mirror flip + EP + capture
     pos.set_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", false);
     if (!verify_pos("kiwipete_init")) { g_network.reset(); return false; }
-    const char* kiwi_moves[] = { "e1g1", "e8c8", "e2a6", "b4a3" };
+    const char* kiwi_moves[] = { "e1g1", "e8c8", "e2a6", "b4c3" };
     for (const char* ms : kiwi_moves) {
         Move m = pos.uci_to_move(ms);
         if (m == MOVE_NONE) { std::cerr << "NNUE selftest FAIL: bad move " << ms << "\n"; g_network.reset(); return false; }
