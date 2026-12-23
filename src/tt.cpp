@@ -126,7 +126,7 @@ void TranspositionTable::store(Key key, Move move, int score, int static_eval, i
         stored_move = existing.move;
     }
 
-    bool stored_pv = tt_pv || (same_key && existing.tt_pv());
+    bool stored_pv = tt_pv || (same_key && existing.gen() == gen_ && existing.tt_pv());
     int tt_score = score_to_tt(score, ply);
     uint8_t clamped_depth = static_cast<uint8_t>(std::clamp(depth, 0, 255));
     uint8_t bpg = static_cast<uint8_t>((gen_ << 3) | (stored_pv ? 0x04U : 0x00U) | (static_cast<uint8_t>(bound) & 0x03U));
