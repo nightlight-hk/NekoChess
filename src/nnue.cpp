@@ -61,6 +61,90 @@ __attribute__((target("avx2")))
 void vec_copy_apply_avx2(int16_t* dst, const int16_t* src,
                          const int16_t* const* rem_w, int rem_n,
                          const int16_t* const* add_w, int add_n) {
+    if (rem_n == 1 && add_n == 1) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* a0 = add_w[0];
+        for (int i = 0; i < HIDDEN_SIZE; i += 64) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16));
+            __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+            __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 48));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 48)));
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 48)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 16), v1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 32), v2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 48), v3);
+        }
+        return;
+    }
+    if (rem_n == 2 && add_n == 1) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* r1 = rem_w[1];
+        const int16_t* a0 = add_w[0];
+        for (int i = 0; i < HIDDEN_SIZE; i += 64) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16));
+            __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+            __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 48));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 48)));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 48)));
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 48)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 16), v1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 32), v2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 48), v3);
+        }
+        return;
+    }
+    if (rem_n == 2 && add_n == 2) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* r1 = rem_w[1];
+        const int16_t* a0 = add_w[0];
+        const int16_t* a1 = add_w[1];
+        for (int i = 0; i < HIDDEN_SIZE; i += 64) {
+            __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
+            __m256i v1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 16));
+            __m256i v2 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 32));
+            __m256i v3 = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i + 48));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(r0 + i + 48)));
+            v0 = _mm256_sub_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i)));
+            v1 = _mm256_sub_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 16)));
+            v2 = _mm256_sub_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 32)));
+            v3 = _mm256_sub_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(r1 + i + 48)));
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(a0 + i + 48)));
+            v0 = _mm256_add_epi16(v0, _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + i)));
+            v1 = _mm256_add_epi16(v1, _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + i + 16)));
+            v2 = _mm256_add_epi16(v2, _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + i + 32)));
+            v3 = _mm256_add_epi16(v3, _mm256_load_si256(reinterpret_cast<const __m256i*>(a1 + i + 48)));
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i), v0);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 16), v1);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 32), v2);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + i + 48), v3);
+        }
+        return;
+    }
     for (int i = 0; i < HIDDEN_SIZE; i += 16) {
         __m256i v = _mm256_load_si256(reinterpret_cast<const __m256i*>(src + i));
         for (int r = 0; r < rem_n; ++r) {
@@ -80,8 +164,11 @@ int forward_avx2_impl(const int16_t stm_acc[HIDDEN_SIZE],
                       int16_t out_bias) {
     const __m256i v_zero = _mm256_setzero_si256();
     const __m256i v_qa   = _mm256_set1_epi16(QA);
-    __m256i v_sum = _mm256_setzero_si256();
+    int64_t sum = 0;
+    alignas(32) int32_t lanes[8];
 
+    // Flush v_sum after each perspective half for generous int32 overflow headroom.
+    __m256i v_sum = _mm256_setzero_si256();
     for (int i = 0; i < HIDDEN_SIZE; i += 16) {
         __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(stm_acc + i));
         __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(out_weights + i));
@@ -89,6 +176,10 @@ int forward_avx2_impl(const int16_t stm_acc[HIDDEN_SIZE],
         __m256i prod = _mm256_mullo_epi16(c, w);
         v_sum = _mm256_add_epi32(v_sum, _mm256_madd_epi16(prod, c));
     }
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v_sum);
+    for (int32_t x : lanes) sum += x;
+
+    v_sum = _mm256_setzero_si256();
     for (int i = 0; i < HIDDEN_SIZE; i += 16) {
         __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(ntm_acc + i));
         __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(out_weights + HIDDEN_SIZE + i));
@@ -96,10 +187,7 @@ int forward_avx2_impl(const int16_t stm_acc[HIDDEN_SIZE],
         __m256i prod = _mm256_mullo_epi16(c, w);
         v_sum = _mm256_add_epi32(v_sum, _mm256_madd_epi16(prod, c));
     }
-
-    alignas(32) int32_t lanes[8];
     _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), v_sum);
-    int64_t sum = 0;
     for (int32_t x : lanes) sum += x;
 
     int64_t output = sum / QA;
@@ -125,6 +213,68 @@ void vec_sub_sse2(int16_t* dst, const int16_t* w) {
         __m128i b = _mm_load_si128(reinterpret_cast<const __m128i*>(w + i));
         _mm_store_si128(reinterpret_cast<__m128i*>(dst + i), _mm_sub_epi16(a, b));
     }
+}
+
+void vec_copy_apply_sse2(int16_t* dst, const int16_t* src,
+                         const int16_t* const* rem_w, int rem_n,
+                         const int16_t* const* add_w, int add_n) {
+    if (rem_n == 1 && add_n == 1) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* a0 = add_w[0];
+        for (int i = 0; i < HIDDEN_SIZE; i += 16) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i + 8));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i + 8)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i + 8)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i + 8), v1);
+        }
+        return;
+    }
+    if (rem_n == 2 && add_n == 1) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* r1 = rem_w[1];
+        const int16_t* a0 = add_w[0];
+        for (int i = 0; i < HIDDEN_SIZE; i += 16) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i + 8));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i + 8)));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(r1 + i)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(r1 + i + 8)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i + 8)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i + 8), v1);
+        }
+        return;
+    }
+    if (rem_n == 2 && add_n == 2) {
+        const int16_t* r0 = rem_w[0];
+        const int16_t* r1 = rem_w[1];
+        const int16_t* a0 = add_w[0];
+        const int16_t* a1 = add_w[1];
+        for (int i = 0; i < HIDDEN_SIZE; i += 16) {
+            __m128i v0 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i));
+            __m128i v1 = _mm_load_si128(reinterpret_cast<const __m128i*>(src + i + 8));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(r0 + i + 8)));
+            v0 = _mm_sub_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(r1 + i)));
+            v1 = _mm_sub_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(r1 + i + 8)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(a0 + i + 8)));
+            v0 = _mm_add_epi16(v0, _mm_load_si128(reinterpret_cast<const __m128i*>(a1 + i)));
+            v1 = _mm_add_epi16(v1, _mm_load_si128(reinterpret_cast<const __m128i*>(a1 + i + 8)));
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(dst + i + 8), v1);
+        }
+        return;
+    }
+    std::memcpy(dst, src, HIDDEN_SIZE * sizeof(int16_t));
+    for (int r = 0; r < rem_n; ++r) vec_sub_sse2(dst, rem_w[r]);
+    for (int a = 0; a < add_n; ++a) vec_add_sse2(dst, add_w[a]);
 }
 #endif
 
@@ -200,6 +350,10 @@ void vec_copy_apply(int16_t* dst, const int16_t* src,
         vec_copy_apply_avx2(dst, src, rem_w, rem_n, add_w, add_n);
         return;
     }
+#endif
+#if defined(NEKOCHESS_X86_64)
+    vec_copy_apply_sse2(dst, src, rem_w, rem_n, add_w, add_n);
+    return;
 #endif
     std::memcpy(dst, src, HIDDEN_SIZE * sizeof(int16_t));
     for (int r = 0; r < rem_n; ++r) vec_sub(dst, rem_w[r]);
