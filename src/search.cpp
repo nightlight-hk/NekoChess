@@ -346,13 +346,13 @@ int Searcher::qsearch(Board& pos, int alpha, int beta, int ply) {
         Move m = list.moves[i];
 
         if (!in_check) {
-            // Delta pruning (skip on promotions)
+            // Delta pruning (skip on promotions and checking captures)
             if (!is_promotion(m) && static_eval != SCORE_NONE) {
                 PieceType victim = is_enpassant(m) ? PAWN : type_of(pos.piece_on(to_sq(m)));
-                if (static_eval + SEE_VALUES[victim] + 200 < alpha) continue;
+                if (static_eval + SEE_VALUES[victim] + 200 < alpha && !pos.gives_check(m)) continue;
             }
-            // SEE pruning: skip losing captures/exchanges
-            if (!see_ge(pos, m, 0)) continue;
+            // SEE pruning: skip losing captures/exchanges (never discard checking captures)
+            if (!see_ge(pos, m, 0) && !pos.gives_check(m)) continue;
         }
 
         if (!try_count_node()) return 0;
@@ -421,13 +421,13 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
     const Key key = pos.tt_key();
 
-    // TT Probe
+    // TT Probe (keep tt_move for ordering, but disallow TT score cutoff at verification entry)
     TTEntry tte{};
     Move tt_move = MOVE_NONE;
     bool tt_hit = tt_.probe(key, tte);
     if (tt_hit) {
         tt_move = tte.move;
-        if (!is_pv && static_cast<int>(tte.depth) >= depth) {
+        if (!is_pv && !verifying && static_cast<int>(tte.depth) >= depth) {
             int tt_score = TranspositionTable::score_from_tt(tte.score, ply);
             Bound b = tte.bound();
             if (b == BOUND_EXACT ||
@@ -452,8 +452,8 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             return static_eval;
         }
 
-        // Null-Move Pruning (NMP) — disabled near the 50-move boundary
-        if (allow_null && depth >= 3 && pos.halfmove_clock() < 96 &&
+        // Null-Move Pruning (NMP) — disabled near the 50-move boundary and during verification
+        if (allow_null && ply >= nmp_min_ply_ && depth >= 3 && pos.halfmove_clock() < 96 &&
             static_eval >= beta && pos.has_non_pawn_material(pos.side_to_move())) {
             if (!movegen::has_legal_move(pos)) return 0; // Stalemate
             int r = 3 + depth / 4 + std::min((static_eval - beta) / 200, 3);
@@ -466,7 +466,10 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             if (is_stopped()) return 0;
             if (score >= beta) {
                 if (depth >= 10) {
+                    int prev_min_ply = nmp_min_ply_;
+                    nmp_min_ply_ = ply + (3 * (depth - r)) / 4;
                     int v = alphabeta(pos, beta - 1, beta, std::max(2, depth - r), ply, cutnode, false, true);
+                    nmp_min_ply_ = prev_min_ply;
                     if (is_stopped()) return 0;
                     if (v >= beta) {
                         return (score >= SCORE_MATE_IN_MAX_PLY) ? beta : score;
@@ -478,8 +481,8 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         }
     }
 
-    // Internal Iterative Reduction (IIR)
-    if (depth >= 4 && tt_move == MOVE_NONE && !in_check) {
+    // Internal Iterative Reduction (IIR) — do not shorten NMP verification entry
+    if (depth >= 4 && tt_move == MOVE_NONE && !in_check && !verifying) {
         --depth;
     }
 
@@ -500,7 +503,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
     int best_score = -SCORE_INFINITE;
     Move best_move = MOVE_NONE;
     int quiets_tried = 0;
-    Move quiet_moves[64];
+    Move quiet_moves[256];
     int quiet_count = 0;
 
     for (int i = 0; i < list.count; ++i) {
@@ -561,12 +564,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
 
         pos.unmake_move();
 
-        if (stop_flag_.load(std::memory_order_relaxed)) return 0;
-
-        if (!noisy) {
-            ++quiets_tried;
-            if (quiet_count < 64) quiet_moves[quiet_count++] = m;
-        }
+        if (is_stopped()) return 0;
 
         if (score > best_score) {
             best_score = score;
@@ -588,13 +586,18 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
                         }
                         int bonus = depth * depth;
                         update_quiet_history(stm, m, bonus);
-                        for (int q = 0; q < quiet_count - 1; ++q) {
+                        for (int q = 0; q < quiet_count; ++q) {
                             update_quiet_history(stm, quiet_moves[q], -bonus);
                         }
                     }
                     break;
                 }
             }
+        }
+
+        if (!noisy) {
+            ++quiets_tried;
+            quiet_moves[quiet_count++] = m;
         }
     }
 
@@ -611,6 +614,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     internal_stop_ = false;
     nodes_ = 0;
     seldepth_ = 0;
+    nmp_min_ply_ = 0;
     print_uci_ = print_uci;
     time_mgr_.start(limits, pos.side_to_move(), move_overhead_ms_);
     tt_.new_search();

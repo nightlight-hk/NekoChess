@@ -71,6 +71,7 @@ private:
     bool internal_stop_ = false;
     uint64_t nodes_ = 0;
     int seldepth_ = 0;
+    int nmp_min_ply_ = 0;
     int move_overhead_ms_ = 15;
     bool own_book_ = false;
     bool print_uci_ = true;
