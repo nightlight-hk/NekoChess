@@ -460,6 +460,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
             move_stack_[ply] = MOVE_NONE;
             if (!try_count_node()) return 0;
             pos.make_null_move();
+            tt_.prefetch(pos.tt_key());
             int score = -alphabeta(pos, -beta, -beta + 1, depth - 1 - r, ply + 1, !cutnode, false, false);
             pos.unmake_null_move();
 
@@ -510,7 +511,12 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         pick_next(list, scores, i);
         Move m = list.moves[i];
         bool noisy = is_capture(m) || is_promotion(m);
-        bool gives_chk = pos.gives_check(m);
+        const bool need_check = !noisy && !in_check &&
+            ((depth >= 3 && i >= (is_pv ? 4 : 3)) ||
+             (!is_root && !is_pv && best_score > SCORE_MATED_IN_MAX_PLY &&
+              ((depth <= 4 && quiets_tried >= (5 + depth * depth)) ||
+               (depth <= 2 && static_eval + 150 * depth <= alpha))));
+        bool gives_chk = need_check && pos.gives_check(m);
 
         // Conservative quiet pruning at low depth
         if (!is_root && !is_pv && !in_check && !gives_chk && !noisy &&
@@ -530,6 +536,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply, boo
         if (!try_count_node()) return 0;
         move_stack_[ply] = m;
         pos.make_move(m);
+        tt_.prefetch(pos.tt_key());
 
         int score;
         if (i == 0) {
