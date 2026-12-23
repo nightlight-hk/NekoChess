@@ -594,7 +594,7 @@ Bitboard Board::attackers_to(Square sq, Bitboard occ) const {
 }
 
 bool Board::is_square_attacked(Square sq, Color by_color, Bitboard occ) const {
-    Bitboard them = color_bb_[by_color];
+    Bitboard them = color_bb_[by_color] & occ;
     if (bitboard::pawn_attacks(~by_color, sq) & pieces_bb_[PAWN] & them) return true;
     if (bitboard::knight_attacks(sq) & pieces_bb_[KNIGHT] & them) return true;
     if (bitboard::king_attacks(sq) & pieces_bb_[KING] & them) return true;
