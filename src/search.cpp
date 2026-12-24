@@ -326,6 +326,8 @@ void SearchWorker::clear_heuristics() {
     std::memset(countermoves_, 0, sizeof(countermoves_));
     std::memset(history_, 0, sizeof(history_));
     std::memset(caphist_, 0, sizeof(caphist_));
+    std::memset(pawn_corr_, 0, sizeof(pawn_corr_));
+    std::memset(nonpawn_corr_, 0, sizeof(nonpawn_corr_));
     if (conthist_) std::memset(conthist_.get(), 0, sizeof(ContHistTable));
     std::memset(move_stack_, 0, sizeof(move_stack_));
     std::fill_n(piece_stack_, MAX_PLY, NO_PIECE);
@@ -421,6 +423,38 @@ void SearchWorker::update_capture_history(Piece attacker, Square to, PieceType v
     }
 }
 
+int SearchWorker::adjust_eval(const Board& pos, int raw_eval) const {
+    int v = raw_eval;
+    const int hmc = pos.halfmove_clock();
+    if (hmc >= 10) {
+        v = v * (200 - std::min(hmc, 100)) / 200;
+    }
+    const Color stm = pos.side_to_move();
+    const int c = pawn_corr_[stm][pos.pawn_key() & (CORR_SIZE - 1)] * 2
+                + nonpawn_corr_[stm][WHITE][pos.nonpawn_key(WHITE) & (CORR_SIZE - 1)]
+                + nonpawn_corr_[stm][BLACK][pos.nonpawn_key(BLACK) & (CORR_SIZE - 1)];
+    v += c / (4 * CORR_GRAIN);
+    return std::clamp(v, -SCORE_TB_WIN_IN_MAX_PLY + 1, SCORE_TB_WIN_IN_MAX_PLY - 1);
+}
+
+void SearchWorker::update_correction(const Board& pos, int depth, int best_score, int raw_static_eval) {
+    int base_eval = raw_static_eval;
+    const int hmc = pos.halfmove_clock();
+    if (hmc >= 10) {
+        base_eval = base_eval * (200 - std::min(hmc, 100)) / 200;
+    }
+    const Color stm = pos.side_to_move();
+    const int weight = std::min(depth * depth + 2 * depth + 1, 128);
+    const int scaled = std::clamp((best_score - base_eval) * CORR_GRAIN, -CORR_MAX, CORR_MAX);
+    auto update_entry = [weight, scaled](int16_t& entry) {
+        int v = (static_cast<int>(entry) * (256 - weight) + scaled * weight) / 256;
+        entry = static_cast<int16_t>(std::clamp(v, -CORR_MAX, CORR_MAX));
+    };
+    update_entry(pawn_corr_[stm][pos.pawn_key() & (CORR_SIZE - 1)]);
+    update_entry(nonpawn_corr_[stm][WHITE][pos.nonpawn_key(WHITE) & (CORR_SIZE - 1)]);
+    update_entry(nonpawn_corr_[stm][BLACK][pos.nonpawn_key(BLACK) & (CORR_SIZE - 1)]);
+}
+
 void SearchWorker::update_pv(int ply, Move m) {
     pv_table_[ply][0] = m;
     for (int i = 0; i < pv_length_[ply + 1]; ++i) {
@@ -510,12 +544,14 @@ int SearchWorker::qsearch(Board& pos, int alpha, int beta, int ply) {
         }
     }
 
+    int raw_static_eval = SCORE_NONE;
     int static_eval = SCORE_NONE;
     int best_score = -SCORE_INFINITE;
 
     if (!in_check) {
-        static_eval = (tt_hit && tte.static_eval != SCORE_NONE) ? static_cast<int>(tte.static_eval)
-                                                                : eval::evaluate(pos);
+        raw_static_eval = (tt_hit && tte.static_eval != SCORE_NONE) ? static_cast<int>(tte.static_eval)
+                                                                    : eval::evaluate(pos);
+        static_eval = adjust_eval(pos, raw_static_eval);
         if (static_eval >= beta) return static_eval;
         if (static_eval > alpha) alpha = static_eval;
         best_score = static_eval;
@@ -577,7 +613,7 @@ int SearchWorker::qsearch(Board& pos, int alpha, int beta, int ply) {
 
     Bound b = (best_score >= beta) ? BOUND_LOWER :
               (best_score > orig_alpha) ? BOUND_EXACT : BOUND_UPPER;
-    owner_.tt_.store(key, best_move, best_score, static_eval, 0, b, ply, tt_pv);
+    owner_.tt_.store(key, best_move, best_score, raw_static_eval, 0, b, ply, tt_pv);
     return best_score;
 }
 
@@ -676,14 +712,16 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
         }
     }
 
-    // Raw static eval (never store refined eval back into TT)
+    // Keep raw static eval for TT storage; use corrected static eval for pruning & search
+    int raw_static_eval = SCORE_NONE;
     int static_eval = SCORE_NONE;
     int eval = SCORE_NONE;
     bool has_prev_eval = false;
     bool improving = false;
     if (!in_check) {
-        static_eval = (tt_hit && tte.static_eval != SCORE_NONE) ? static_cast<int>(tte.static_eval)
-                                                                : eval::evaluate(pos);
+        raw_static_eval = (tt_hit && tte.static_eval != SCORE_NONE) ? static_cast<int>(tte.static_eval)
+                                                                    : eval::evaluate(pos);
+        static_eval = adjust_eval(pos, raw_static_eval);
         if (!is_excluded) {
             eval_stack_[ply] = static_eval;
         }
@@ -938,7 +976,16 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
     if (!is_excluded) {
         Bound bound = (best_score >= beta) ? BOUND_LOWER :
                       (best_score > orig_alpha) ? BOUND_EXACT : BOUND_UPPER;
-        owner_.tt_.store(key, best_move, best_score, static_eval, depth, bound, ply, tt_pv);
+        owner_.tt_.store(key, best_move, best_score, raw_static_eval, depth, bound, ply, tt_pv);
+
+        if (!in_check && raw_static_eval != SCORE_NONE &&
+            std::abs(best_score) < SCORE_TB_WIN_IN_MAX_PLY &&
+            (best_move == MOVE_NONE || (!is_capture(best_move) && !is_promotion(best_move))) &&
+            (bound == BOUND_EXACT ||
+             (bound == BOUND_LOWER && best_score > static_eval) ||
+             (bound == BOUND_UPPER && best_score < static_eval))) {
+            update_correction(pos, depth, best_score, raw_static_eval);
+        }
     }
     return best_score;
 }

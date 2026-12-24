@@ -44,6 +44,11 @@ struct SearchWorker {
     Move countermoves_[COLOR_NB][SQUARE_NB][SQUARE_NB];
     int history_[COLOR_NB][SQUARE_NB][SQUARE_NB];
     int16_t caphist_[PIECE_NB][SQUARE_NB][PIECE_TYPE_NB];
+    static constexpr int CORR_SIZE = 16384;
+    static constexpr int CORR_GRAIN = 256;
+    static constexpr int CORR_MAX = 25600;
+    int16_t pawn_corr_[COLOR_NB][CORR_SIZE];
+    int16_t nonpawn_corr_[COLOR_NB][COLOR_NB][CORR_SIZE];
     Move move_stack_[MAX_PLY];
     Piece piece_stack_[MAX_PLY];
     int eval_stack_[MAX_PLY];
@@ -91,6 +96,8 @@ struct SearchWorker {
     void update_quiet_history(Color stm, Move m, Piece p, int ply, int bonus);
     void update_capture_history(Piece attacker, Square to, PieceType victim, int bonus);
     int get_quiet_history(Color stm, Move m, Piece p, int ply) const;
+    int adjust_eval(const Board& pos, int raw_eval) const;
+    void update_correction(const Board& pos, int depth, int best_score, int static_eval);
     void update_pv(int ply, Move m);
     void print_info(const Board& pos, int depth, int score, int bound_flag, int active_threads,
                     const Move* override_pv = nullptr, int override_pv_len = -1) const;

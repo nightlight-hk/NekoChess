@@ -66,7 +66,11 @@ void Board::clear() {
     halfmove_clock_ = 0;
     fullmove_number_ = 1;
     plies_from_null_ = 0;
+    chess960_ = false;
     hash_ = 0;
+    pawn_key_ = 0;
+    nonpawn_key_[WHITE] = 0;
+    nonpawn_key_[BLACK] = 0;
     phase_ = 0;
     undo_stack_.clear();
 }
@@ -117,7 +121,10 @@ void Board::put_piece(Piece p, Square sq) {
     color_bb_[c] |= b;
     mailbox_[sq] = p;
     if (pt == KING) king_sq_[c] = sq;
-    hash_ ^= zobrist::PSQ[p][sq];
+    Key psq = zobrist::PSQ[p][sq];
+    hash_ ^= psq;
+    if (pt == PAWN) pawn_key_ ^= psq;
+    else nonpawn_key_[c] ^= psq;
     mg_[c] += eval::psq_mg(p, sq);
     eg_[c] += eval::psq_eg(p, sq);
     phase_ += eval::piece_phase(pt);
@@ -133,7 +140,10 @@ void Board::remove_piece(Square sq) {
     pieces_bb_[pt] ^= b;
     color_bb_[c] ^= b;
     mailbox_[sq] = NO_PIECE;
-    hash_ ^= zobrist::PSQ[p][sq];
+    Key psq = zobrist::PSQ[p][sq];
+    hash_ ^= psq;
+    if (pt == PAWN) pawn_key_ ^= psq;
+    else nonpawn_key_[c] ^= psq;
     mg_[c] -= eval::psq_mg(p, sq);
     eg_[c] -= eval::psq_eg(p, sq);
     phase_ -= eval::piece_phase(pt);
@@ -378,6 +388,9 @@ void Board::make_move(Move m) {
     u.fullmove_number = fullmove_number_;
     u.plies_from_null = plies_from_null_;
     u.hash = hash_;
+    u.pawn_key = pawn_key_;
+    u.nonpawn_key[WHITE] = nonpawn_key_[WHITE];
+    u.nonpawn_key[BLACK] = nonpawn_key_[BLACK];
     u.mg[WHITE] = mg_[WHITE];
     u.mg[BLACK] = mg_[BLACK];
     u.eg[WHITE] = eg_[WHITE];
@@ -575,6 +588,9 @@ void Board::unmake_move() {
     fullmove_number_ = u.fullmove_number;
     plies_from_null_ = u.plies_from_null;
     hash_ = u.hash;
+    pawn_key_ = u.pawn_key;
+    nonpawn_key_[WHITE] = u.nonpawn_key[WHITE];
+    nonpawn_key_[BLACK] = u.nonpawn_key[BLACK];
     mg_[WHITE] = u.mg[WHITE];
     mg_[BLACK] = u.mg[BLACK];
     eg_[WHITE] = u.eg[WHITE];
@@ -597,6 +613,9 @@ void Board::make_null_move() {
     u.fullmove_number = fullmove_number_;
     u.plies_from_null = plies_from_null_;
     u.hash = hash_;
+    u.pawn_key = pawn_key_;
+    u.nonpawn_key[WHITE] = nonpawn_key_[WHITE];
+    u.nonpawn_key[BLACK] = nonpawn_key_[BLACK];
     u.mg[WHITE] = mg_[WHITE];
     u.mg[BLACK] = mg_[BLACK];
     u.eg[WHITE] = eg_[WHITE];
@@ -632,6 +651,9 @@ void Board::unmake_null_move() {
     fullmove_number_ = u.fullmove_number;
     plies_from_null_ = u.plies_from_null;
     hash_ = u.hash;
+    pawn_key_ = u.pawn_key;
+    nonpawn_key_[WHITE] = u.nonpawn_key[WHITE];
+    nonpawn_key_[BLACK] = u.nonpawn_key[BLACK];
 
     assert(verify_consistency());
 }
@@ -765,13 +787,23 @@ bool Board::verify_consistency() const {
         return false;
     }
     int rmg[2] = { 0, 0 }, reg[2] = { 0, 0 }, rphase = 0;
+    Key rpawn = 0;
+    Key rnonpawn[COLOR_NB] = { 0, 0 };
     for (int s = 0; s < SQUARE_NB; ++s) {
         Piece p = mailbox_[s];
         if (p == NO_PIECE) continue;
         Color c = color_of(p);
+        PieceType pt = type_of(p);
+        Key psq = zobrist::PSQ[p][s];
+        if (pt == PAWN) rpawn ^= psq;
+        else rnonpawn[c] ^= psq;
         rmg[c] += eval::psq_mg(p, static_cast<Square>(s));
         reg[c] += eval::psq_eg(p, static_cast<Square>(s));
-        rphase += eval::piece_phase(type_of(p));
+        rphase += eval::piece_phase(pt);
+    }
+    if (rpawn != pawn_key_ || rnonpawn[WHITE] != nonpawn_key_[WHITE] || rnonpawn[BLACK] != nonpawn_key_[BLACK]) {
+        std::cerr << "Correction key mismatch! FEN=" << to_fen() << "\n";
+        return false;
     }
     if (rmg[0] != mg_[0] || rmg[1] != mg_[1] || reg[0] != eg_[0] || reg[1] != eg_[1] || rphase != phase_) {
         std::cerr << "PeSTO incremental mismatch! FEN=" << to_fen() << "\n";

@@ -28,6 +28,8 @@ struct UndoInfo {
     int fullmove_number = 1;
     int plies_from_null = 0;
     Key hash = 0;
+    Key pawn_key = 0;
+    Key nonpawn_key[COLOR_NB] = { 0, 0 };
     int mg[COLOR_NB] = { 0, 0 };
     int eg[COLOR_NB] = { 0, 0 };
     int phase = 0;
@@ -64,6 +66,8 @@ public:
     int halfmove_clock() const { return halfmove_clock_; }
     int fullmove_number() const { return fullmove_number_; }
     Key hash() const { return hash_; }
+    Key pawn_key() const { return pawn_key_; }
+    Key nonpawn_key(Color c) const { return nonpawn_key_[c]; }
     Key tt_key() const;
     bool has_legal_ep() const;
     bool is_chess960() const { return chess960_; }
@@ -138,6 +142,8 @@ private:
     int plies_from_null_ = 0;
     bool chess960_ = false;
     Key hash_ = 0;
+    Key pawn_key_ = 0;
+    Key nonpawn_key_[COLOR_NB] = { 0, 0 };
 
     int mg_[COLOR_NB] = { 0, 0 };
     int eg_[COLOR_NB] = { 0, 0 };
