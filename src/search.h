@@ -113,9 +113,12 @@ public:
     int threads() const { return num_threads_; }
     void clear();
     void prepare_search() {
+        std::lock_guard<std::mutex> lock(stop_mtx_);
         external_stop_.store(false, std::memory_order_release);
         search_stop_.store(false, std::memory_order_release);
+        time_prepared_ = false;
     }
+    void prepare_search(const Board& pos, const SearchLimits& limits);
     void stop();
     void ponderhit();
 
@@ -146,7 +149,7 @@ private:
                external_stop_.load(std::memory_order_relaxed);
     }
     uint64_t total_nodes(int active_threads) const;
-    void helper_loop(int worker_idx);
+    void helper_loop(int worker_idx, uint64_t initial_gen);
     void stop_pool();
 
     TranspositionTable tt_;
@@ -174,6 +177,7 @@ private:
     int move_overhead_ms_ = 20;
     int syzygy_probe_depth_ = 1;
     int prev_search_score_ = SCORE_NONE;
+    bool time_prepared_ = false;
     bool ponder_enabled_ = false;
     bool own_book_ = false;
     bool print_uci_ = true;

@@ -5,6 +5,7 @@
 #include "syzygy.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -1116,8 +1117,8 @@ Searcher::~Searcher() {
     stop_pool();
 }
 
-void Searcher::helper_loop(int worker_idx) {
-    uint64_t seen_gen = 0;
+void Searcher::helper_loop(int worker_idx, uint64_t initial_gen) {
+    uint64_t seen_gen = initial_gen;
     while (true) {
         Board hpos;
         int max_d = 0;
@@ -1136,6 +1137,7 @@ void Searcher::helper_loop(int worker_idx) {
 
         {
             std::lock_guard<std::mutex> lock(pool_mtx_);
+            assert(active_helpers_ > 0);
             --active_helpers_;
             if (active_helpers_ == 0) {
                 done_cv_.notify_one();
@@ -1159,6 +1161,7 @@ void Searcher::stop_pool() {
     {
         std::lock_guard<std::mutex> lock(pool_mtx_);
         pool_shutdown_ = false;
+        pool_gen_ = 0;
         active_helpers_ = 0;
         search_stop_.store(false, std::memory_order_release);
     }
@@ -1175,9 +1178,14 @@ void Searcher::set_threads(int n) {
         workers_.push_back(std::make_unique<SearchWorker>(*this, i));
     }
     if (n > 1) {
+        uint64_t start_gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(pool_mtx_);
+            start_gen = pool_gen_;
+        }
         helper_threads_.reserve(static_cast<size_t>(n - 1));
         for (int i = 1; i < n; ++i) {
-            helper_threads_.emplace_back([this, i]() { helper_loop(i); });
+            helper_threads_.emplace_back([this, i, start_gen]() { helper_loop(i, start_gen); });
         }
     }
 }
@@ -1257,6 +1265,15 @@ bool Searcher::see_ge(const Board& pos, Move m, int threshold) {
     return side != us;
 }
 
+void Searcher::prepare_search(const Board& pos, const SearchLimits& limits) {
+    std::lock_guard<std::mutex> lock(stop_mtx_);
+    external_stop_.store(false, std::memory_order_release);
+    search_stop_.store(false, std::memory_order_release);
+    const int game_ply = std::max(0, (pos.fullmove_number() - 1) * 2 + (pos.side_to_move() == BLACK ? 1 : 0));
+    time_mgr_.start(limits, pos.side_to_move(), game_ply, move_overhead_ms_, ponder_enabled_);
+    time_prepared_ = true;
+}
+
 void Searcher::stop() {
     {
         std::lock_guard<std::mutex> lock(stop_mtx_);
@@ -1296,11 +1313,17 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
 
 SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_uci) {
     SearchInfo info;
-    search_stop_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(stop_mtx_);
+        if (!time_prepared_) {
+            search_stop_.store(false, std::memory_order_release);
+            const int game_ply = std::max(0, (pos.fullmove_number() - 1) * 2 + (pos.side_to_move() == BLACK ? 1 : 0));
+            time_mgr_.start(limits, pos.side_to_move(), game_ply, move_overhead_ms_, ponder_enabled_);
+        }
+        time_prepared_ = false;
+    }
     tb_hits_.store(0, std::memory_order_relaxed);
     print_uci_ = print_uci;
-    const int game_ply = std::max(0, (pos.fullmove_number() - 1) * 2 + (pos.side_to_move() == BLACK ? 1 : 0));
-    time_mgr_.start(limits, pos.side_to_move(), game_ply, move_overhead_ms_, ponder_enabled_);
     tt_.new_search();
 
     // Enforce single-thread search for exact node limits and deterministic datagen
@@ -1400,7 +1423,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         ~PoolWaitGuard() { stop_and_wait(); }
     } pool_guard(*this);
 
-    if (active_threads > 1) {
+    if (active_threads > 1 && !external_stop_.load(std::memory_order_acquire)) {
         {
             std::lock_guard<std::mutex> lock(pool_mtx_);
             pool_root_pos_ = detached_root;

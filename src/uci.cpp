@@ -403,7 +403,7 @@ void loop() {
                 iss.seekg(saved);
                 SearchLimits limits = parse_go(iss);
                 Board search_pos = pos;
-                searcher.prepare_search();
+                searcher.prepare_search(search_pos, limits);
                 search_thread = std::thread([&searcher, search_pos, limits]() mutable {
                     searcher.search(search_pos, limits, true);
                 });
