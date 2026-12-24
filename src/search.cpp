@@ -794,6 +794,49 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
                 }
             }
         }
+
+        // ProbCut (shallow capture confirmation above beta + margin)
+        if (depth >= 5) {
+            const int pc_beta = std::min(beta + 180, SCORE_TB_WIN_IN_MAX_PLY - 1);
+            if (!(tt_hit && static_cast<int>(tte.depth) >= depth - 3 && tt_score < pc_beta)) {
+                movegen::MoveList pc_list;
+                movegen::generate_noisy(pos, pc_list);
+                int pc_scores[256];
+                for (int i = 0; i < pc_list.count; ++i) {
+                    Move pm = pc_list.moves[i];
+                    Piece att_p = pos.piece_on(from_sq(pm));
+                    PieceType victim = is_enpassant(pm) ? PAWN : type_of(pos.piece_on(to_sq(pm)));
+                    PieceType attacker = type_of(att_p);
+                    int s = MVV_VALUES[victim] * 64 - MVV_VALUES[attacker];
+                    if (is_promotion(pm)) s += MVV_VALUES[promo_piece_type(pm)] * 64;
+                    if (att_p < PIECE_NB && victim < PIECE_TYPE_NB) {
+                        s += caphist_[att_p][to_sq(pm)][victim];
+                    }
+                    pc_scores[i] = s;
+                }
+                const int see_thresh = pc_beta - static_eval;
+                for (int i = 0; i < pc_list.count; ++i) {
+                    pick_next(pc_list, pc_scores, i);
+                    Move pm = pc_list.moves[i];
+                    if (!Searcher::see_ge(pos, pm, see_thresh)) continue;
+                    if (!try_count_node()) return 0;
+                    move_stack_[ply] = pm;
+                    piece_stack_[ply] = pos.piece_on(from_sq(pm));
+                    pos.make_move(pm);
+                    owner_.tt_.prefetch(pos.tt_key());
+                    int pc_score = -qsearch(pos, -pc_beta, -pc_beta + 1, ply + 1);
+                    if (!is_stopped() && pc_score >= pc_beta) {
+                        pc_score = -alphabeta(pos, -pc_beta, -pc_beta + 1, depth - 4, ply + 1, !cutnode, true);
+                    }
+                    pos.unmake_move();
+                    if (is_stopped()) return 0;
+                    if (pc_score >= pc_beta) {
+                        owner_.tt_.store(key, pm, pc_score, raw_static_eval, depth - 3, BOUND_LOWER, ply, tt_pv);
+                        return pc_score;
+                    }
+                }
+            }
+        }
     }
 
     // Internal Iterative Reduction (IIR) — restricted to PV or expected cut nodes
@@ -864,6 +907,10 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
             if (is_stopped()) return 0;
             if (s_score < s_beta) {
                 extension = 1;
+            } else if (s_beta >= beta) {
+                return s_beta;
+            } else if (tt_score >= beta || cutnode) {
+                extension = -1;
             }
         }
 
