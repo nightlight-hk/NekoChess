@@ -5,6 +5,7 @@
 #include "movegen.h"
 #include "nnue.h"
 #include "search.h"
+#include "syzygy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -87,6 +88,7 @@ SearchLimits parse_go(std::istringstream& iss) {
         else if (token == "nodes")     iss >> limits.nodes;
         else if (token == "mate")      iss >> limits.mate;
         else if (token == "infinite")  limits.infinite = true;
+        else if (token == "ponder")    limits.ponder = true;
     }
     return limits;
 }
@@ -127,7 +129,7 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
         pos.set_chess960(g_chess960);
     } else if (lname == "ownbook") {
         searcher.set_own_book(lower(value) == "true");
-    } else if (lname == "bookfile") {
+    } else if (lname == "bookpath" || lname == "bookfile") {
         if (value.empty() || value == "<empty>") {
             searcher.clear_book();
         } else if (!searcher.load_book(value)) {
@@ -136,6 +138,26 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
             std::cout << "info string Loaded Polyglot book: " << value
                       << " (" << searcher.book().size() << " entries)\n" << std::flush;
         }
+    } else if (lname == "ponder") {
+        searcher.set_ponder(lower(value) == "true");
+    } else if (lname == "syzygypath") {
+        if (value.empty() || value == "<empty>") {
+            syzygy::free();
+            searcher.clear();
+            std::cout << "info string Cleared Syzygy tablebases\n" << std::flush;
+        } else if (syzygy::init(value)) {
+            searcher.clear();
+            std::cout << "info string Loaded Syzygy tablebases up to "
+                      << syzygy::max_pieces() << " pieces from " << value << "\n" << std::flush;
+        } else {
+            searcher.clear();
+            std::cout << "info string No Syzygy tablebases found at " << value << "\n" << std::flush;
+        }
+    } else if (lname == "syzygyprobedepth") {
+        try {
+            int d = std::stoi(value);
+            searcher.set_syzygy_probe_depth(std::clamp(d, 1, 100));
+        } catch (...) {}
     } else if (lname == "move overhead") {
         try {
             int ms = std::stoi(value);
@@ -341,12 +363,15 @@ void loop() {
         if (cmd == "uci") {
             std::cout << "id name NekoChess\n"
                       << "id author NightCat\n"
-                      << "option name Hash type spin default 64 min 1 max 4096\n"
+                      << "option name Hash type spin default 128 min 1 max 4096\n"
                       << "option name Threads type spin default 1 min 1 max 256\n"
+                      << "option name Move Overhead type spin default 20 min 0 max 5000\n"
+                      << "option name Ponder type check default false\n"
+                      << "option name SyzygyPath type string default <empty>\n"
+                      << "option name SyzygyProbeDepth type spin default 1 min 1 max 100\n"
                       << "option name UCI_Chess960 type check default false\n"
                       << "option name OwnBook type check default false\n"
-                      << "option name BookFile type string default <empty>\n"
-                      << "option name Move Overhead type spin default 15 min 0 max 5000\n"
+                      << "option name BookPath type string default <empty>\n"
                       << "option name EvalFile type string default <empty>\n"
                       << "uciok\n" << std::flush;
         } else if (cmd == "isready") {
@@ -383,6 +408,8 @@ void loop() {
                     searcher.search(search_pos, limits, true);
                 });
             }
+        } else if (cmd == "ponderhit") {
+            searcher.ponderhit();
         } else if (cmd == "stop") {
             join_search(search_thread, searcher);
         } else if (cmd == "quit") {
@@ -415,6 +442,7 @@ void loop() {
     }
 
     join_search(search_thread, searcher);
+    syzygy::free();
 }
 
 } // namespace nekochess::uci

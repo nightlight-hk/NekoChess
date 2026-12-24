@@ -110,8 +110,11 @@ public:
         search_stop_.store(false, std::memory_order_release);
     }
     void stop();
+    void ponderhit();
 
     void set_move_overhead(int ms) { move_overhead_ms_ = ms; }
+    void set_ponder(bool enabled) { ponder_enabled_ = enabled; }
+    void set_syzygy_probe_depth(int d) { syzygy_probe_depth_ = (d < 1) ? 1 : d; }
     void set_own_book(bool enabled) { own_book_ = enabled; }
     bool load_book(const std::string& path) { return book_.load(path); }
     void clear_book() { book_.clear(); }
@@ -158,9 +161,12 @@ private:
 
     std::atomic<bool> external_stop_{ false };
     std::atomic<bool> search_stop_{ false };
+    std::atomic<uint64_t> tb_hits_{ 0 };
     std::mutex stop_mtx_;
     std::condition_variable stop_cv_;
-    int move_overhead_ms_ = 15;
+    int move_overhead_ms_ = 20;
+    int syzygy_probe_depth_ = 1;
+    bool ponder_enabled_ = false;
     bool own_book_ = false;
     bool print_uci_ = true;
 };

@@ -196,6 +196,9 @@ constexpr int SCORE_INFINITE = 32000;
 constexpr int SCORE_MATE = 31000;
 constexpr int SCORE_MATE_IN_MAX_PLY = SCORE_MATE - MAX_PLY;
 constexpr int SCORE_MATED_IN_MAX_PLY = -SCORE_MATE_IN_MAX_PLY;
+constexpr int SCORE_TB_WIN = 29000;
+constexpr int SCORE_TB_WIN_IN_MAX_PLY = SCORE_TB_WIN - MAX_PLY;
+constexpr int SCORE_TB_LOSS_IN_MAX_PLY = -SCORE_TB_WIN_IN_MAX_PLY;
 constexpr int SCORE_NONE = 32001;
 
 // Bound types for TT

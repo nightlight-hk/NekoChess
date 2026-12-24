@@ -2,6 +2,7 @@
 #include "eval.h"
 #include "movegen.h"
 #include "nnue.h"
+#include "syzygy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -443,8 +444,11 @@ void SearchWorker::print_info(const Board& pos, int depth, int score, int bound_
 
     std::cout << " nodes " << nodes
               << " nps " << nps
-              << " hashfull " << owner_.tt_.hashfull()
-              << " time " << owner_.time_mgr_.elapsed_ms()
+              << " hashfull " << owner_.tt_.hashfull();
+    if (syzygy::max_pieces() > 0) {
+        std::cout << " tbhits " << owner_.tb_hits_.load(std::memory_order_relaxed);
+    }
+    std::cout << " time " << owner_.time_mgr_.elapsed_ms()
               << " pv";
 
     Board copy = pos;
@@ -642,6 +646,36 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
         }
     }
 
+    // Syzygy WDL probing (only with no castling rights and halfmove_clock == 0)
+    if (!is_root && !is_excluded && depth >= owner_.syzygy_probe_depth_ &&
+        syzygy::max_pieces() >= 3 &&
+        pos.castling_rights() == 0 && pos.halfmove_clock() == 0 &&
+        bitboard::popcount(pos.occupied()) <= syzygy::max_pieces()) {
+        int wdl = 0;
+        if (syzygy::probe_wdl(pos, wdl)) {
+            owner_.tb_hits_.fetch_add(1, std::memory_order_relaxed);
+            int tb_score = 0;
+            Bound tb_bound = BOUND_EXACT;
+            if (wdl == syzygy::WDL_WIN) {
+                tb_score = SCORE_TB_WIN - ply;
+                tb_bound = BOUND_LOWER;
+            } else if (wdl == syzygy::WDL_LOSS) {
+                tb_score = -SCORE_TB_WIN + ply;
+                tb_bound = BOUND_UPPER;
+            } else {
+                tb_score = 0;
+                tb_bound = BOUND_EXACT;
+            }
+            if (tb_bound == BOUND_EXACT ||
+                (tb_bound == BOUND_LOWER && tb_score >= beta) ||
+                (tb_bound == BOUND_UPPER && tb_score <= alpha)) {
+                owner_.tt_.store(key, MOVE_NONE, tb_score, SCORE_NONE,
+                                 std::min(depth + 6, 255), tb_bound, ply, tt_pv);
+                return tb_score;
+            }
+        }
+    }
+
     // Raw static eval (never store refined eval back into TT)
     int static_eval = SCORE_NONE;
     int eval = SCORE_NONE;
@@ -655,8 +689,8 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
         }
         eval = static_eval;
 
-        // Refine eval using non-mate TT bound
-        if (tt_hit && tt_score != SCORE_NONE && std::abs(tt_score) < SCORE_MATE_IN_MAX_PLY) {
+        // Refine eval using non-mate, non-TB TT bound
+        if (tt_hit && tt_score != SCORE_NONE && std::abs(tt_score) < SCORE_TB_WIN_IN_MAX_PLY) {
             Bound b = tte.bound();
             if (b == BOUND_EXACT ||
                 (b == BOUND_LOWER && tt_score > eval) ||
@@ -678,7 +712,7 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
     }
 
     // Pruning techniques (non-PV, not in check, not verifying NMP, not singular-excluded)
-    if (!is_pv && !in_check && !verifying && !is_excluded && std::abs(beta) < SCORE_MATE_IN_MAX_PLY) {
+    if (!is_pv && !in_check && !verifying && !is_excluded && std::abs(beta) < SCORE_TB_WIN_IN_MAX_PLY) {
         // Reverse Futility Pruning (RFP) — tighter when improving, never looser than baseline 85*d
         if (depth <= 7 && eval - (85 - 15 * (improving ? 1 : 0)) * depth >= beta) {
             if (!movegen::has_legal_move(pos)) return 0;
@@ -785,7 +819,7 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
             m == tt_move && tt_hit &&
             static_cast<int>(tte.depth) >= depth - 3 &&
             (tte.bound() == BOUND_LOWER || tte.bound() == BOUND_EXACT) &&
-            std::abs(tt_score) < SCORE_MATE_IN_MAX_PLY) {
+            std::abs(tt_score) < SCORE_TB_WIN_IN_MAX_PLY) {
             int s_beta = std::max(-SCORE_MATE + 1, tt_score - 2 * depth);
             int s_depth = (depth - 1) / 2;
             int s_score = alphabeta(pos, s_beta - 1, s_beta, s_depth, ply, cutnode, true, false, m);
@@ -979,6 +1013,7 @@ void Searcher::init_tables() {
 }
 
 Searcher::Searcher() {
+    tt_.resize(128);
     workers_.push_back(std::make_unique<SearchWorker>(*this, 0));
     clear();
 }
@@ -1132,6 +1167,15 @@ void Searcher::stop() {
         std::lock_guard<std::mutex> lock(stop_mtx_);
         external_stop_.store(true, std::memory_order_release);
         search_stop_.store(true, std::memory_order_release);
+        time_mgr_.stop_pondering();
+    }
+    stop_cv_.notify_all();
+}
+
+void Searcher::ponderhit() {
+    {
+        std::lock_guard<std::mutex> lock(stop_mtx_);
+        time_mgr_.on_ponderhit();
     }
     stop_cv_.notify_all();
 }
@@ -1158,6 +1202,7 @@ int Searcher::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
 SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_uci) {
     SearchInfo info;
     search_stop_.store(false, std::memory_order_release);
+    tb_hits_.store(0, std::memory_order_relaxed);
     print_uci_ = print_uci;
     time_mgr_.start(limits, pos.side_to_move(), move_overhead_ms_);
     tt_.new_search();
@@ -1175,8 +1220,8 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     SearchWorker& main_worker = *workers_[0];
     NnueScopeGuard nnue_guard(pos, main_worker.nnue_state_.get());
 
-    // Polyglot opening book probe (0 ms reply for moves 1-8; disabled for node-limited label searches)
-    if (own_book_ && book_.is_loaded() && !limits.infinite && limits.depth == 0 &&
+    // Polyglot opening book probe (0 ms reply for moves 1-8; disabled while pondering or node-limited)
+    if (own_book_ && book_.is_loaded() && !limits.infinite && !limits.ponder && limits.depth == 0 &&
         limits.nodes == 0 && limits.soft_nodes == 0) {
         Move bm = book_.probe(pos, 8, false);
         if (bm != MOVE_NONE) {
@@ -1199,7 +1244,32 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         return info;
     }
 
-    if (root_moves.count == 1 && time_mgr_.is_clock_mode()) {
+    // Syzygy DTZ root probe (exact 50-move conversion; disabled when pondering/infinite/limited)
+    if (!limits.ponder && !limits.infinite && limits.depth == 0 &&
+        limits.nodes == 0 && limits.soft_nodes == 0 &&
+        syzygy::max_pieces() >= 3 && pos.castling_rights() == 0 &&
+        bitboard::popcount(pos.occupied()) <= syzygy::max_pieces()) {
+        Move tb_move = MOVE_NONE;
+        int tb_score = 0;
+        if (syzygy::probe_root_dtz(pos, tb_move, tb_score)) {
+            tb_hits_.fetch_add(1, std::memory_order_relaxed);
+            info.best_move = tb_move;
+            info.score = tb_score;
+            info.depth = 1;
+            info.nodes = 1;
+            info.elapsed_ms = time_mgr_.elapsed_ms();
+            if (print_uci_) {
+                std::cout << "info depth 1 seldepth 1 ";
+                format_score(tb_score, std::cout);
+                std::cout << " nodes 1 nps 1 tbhits 1 time " << info.elapsed_ms
+                          << " pv " << pos.move_to_uci(tb_move) << "\n";
+                std::cout << "bestmove " << pos.move_to_uci(tb_move) << "\n" << std::flush;
+            }
+            return info;
+        }
+    }
+
+    if (root_moves.count == 1 && time_mgr_.is_clock_mode() && !limits.ponder) {
         info.best_move = root_moves.moves[0];
         info.depth = 1;
         info.nodes = 1;
@@ -1335,10 +1405,13 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         if (limits.soft_nodes > 0 && main_worker.local_nodes_ >= limits.soft_nodes) break;
     }
 
-    // In infinite mode, keep helpers running until an explicit stop arrives
-    if (limits.infinite && !external_stop_.load(std::memory_order_acquire)) {
+    // In infinite or ponder mode (if max_depth reached before ponderhit/stop), wait safely
+    if ((limits.infinite || time_mgr_.is_pondering()) && !external_stop_.load(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lock(stop_mtx_);
-        stop_cv_.wait(lock, [this]() { return external_stop_.load(std::memory_order_acquire); });
+        stop_cv_.wait(lock, [this, &limits]() {
+            return external_stop_.load(std::memory_order_acquire) ||
+                   (!limits.infinite && !time_mgr_.is_pondering());
+        });
     }
 
     // Stop and wait for all persistent helpers before reading helper snapshots
@@ -1348,6 +1421,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     info.nodes = total_nodes(active_threads);
     info.elapsed_ms = time_mgr_.elapsed_ms();
 
+    int winning_idx = 0;
     // Best-thread voting & mate-preference across completed workers (after all helpers stopped)
     if (active_threads > 1 && limits.mate == 0) {
         int best_idx = 0;
@@ -1422,6 +1496,7 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
             if (best_idx != 0) {
                 const SearchWorker& winner = *workers_[best_idx];
                 if (movegen::is_legal(pos, winner.completed_best_move_)) {
+                    winning_idx = best_idx;
                     info.best_move = winner.completed_best_move_;
                     info.score = winner.completed_score_;
                     info.depth = winner.completed_depth_;
@@ -1436,10 +1511,26 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     // Defense-in-depth legality guard before emitting bestmove
     if (info.best_move == MOVE_NONE || !movegen::is_legal(pos, info.best_move)) {
         info.best_move = root_moves.moves[0];
+        winning_idx = -1;
     }
 
     if (print_uci_) {
-        std::cout << "bestmove " << pos.move_to_uci(info.best_move) << "\n" << std::flush;
+        std::cout << "bestmove " << pos.move_to_uci(info.best_move);
+        if (winning_idx >= 0) {
+            const SearchWorker& winner = *workers_[winning_idx];
+            if (winner.completed_pv_len_ >= 2 && winner.completed_pv_[0] == info.best_move) {
+                Move pm = winner.completed_pv_[1];
+                if (pm != MOVE_NONE) {
+                    Board copy = pos;
+                    copy.attach_nnue(nullptr);
+                    copy.make_move(info.best_move);
+                    if (movegen::is_legal(copy, pm)) {
+                        std::cout << " ponder " << copy.move_to_uci(pm);
+                    }
+                }
+            }
+        }
+        std::cout << "\n" << std::flush;
     }
     return info;
 }

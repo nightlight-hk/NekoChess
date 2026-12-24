@@ -2,6 +2,7 @@
 
 #include "types.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 
@@ -19,6 +20,7 @@ struct SearchLimits {
     uint64_t soft_nodes = 0;
     int mate = 0;
     bool infinite = false;
+    bool ponder = false;
 
     bool has_clock() const { return wtime >= 0 || btime >= 0; }
 };
@@ -28,6 +30,10 @@ public:
     using Clock = std::chrono::steady_clock;
 
     void start(const SearchLimits& limits, Color stm, int move_overhead_ms);
+    void on_ponderhit();
+    void stop_pondering() { pondering_.store(false, std::memory_order_release); }
+    bool is_pondering() const { return pondering_.load(std::memory_order_acquire); }
+
     int64_t elapsed_ms() const;
 
     bool should_stop_hard() const;
@@ -41,7 +47,14 @@ public:
     uint64_t node_limit() const { return node_limit_; }
 
 private:
-    Clock::time_point start_time_;
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   Clock::now().time_since_epoch())
+            .count();
+    }
+
+    std::atomic<int64_t> start_ns_{ 0 };
+    std::atomic<bool> pondering_{ false };
     int64_t soft_limit_ms_ = 0;
     int64_t hard_limit_ms_ = 0;
     uint64_t node_limit_ = 0;

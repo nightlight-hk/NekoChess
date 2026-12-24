@@ -50,14 +50,14 @@ void TranspositionTable::prefetch(Key key) const {
 }
 
 int TranspositionTable::score_to_tt(int score, int ply) {
-    if (score >= SCORE_MATE_IN_MAX_PLY) return score + ply;
-    if (score <= SCORE_MATED_IN_MAX_PLY) return score - ply;
+    if (score >= SCORE_TB_WIN_IN_MAX_PLY) return score + ply;
+    if (score <= SCORE_TB_LOSS_IN_MAX_PLY) return score - ply;
     return score;
 }
 
 int TranspositionTable::score_from_tt(int score, int ply) {
-    if (score >= SCORE_MATE_IN_MAX_PLY) return score - ply;
-    if (score <= SCORE_MATED_IN_MAX_PLY) return score + ply;
+    if (score >= SCORE_TB_WIN_IN_MAX_PLY) return score - ply;
+    if (score <= SCORE_TB_LOSS_IN_MAX_PLY) return score + ply;
     return score;
 }
 
