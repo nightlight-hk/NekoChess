@@ -166,6 +166,7 @@ private:
     std::condition_variable stop_cv_;
     int move_overhead_ms_ = 20;
     int syzygy_probe_depth_ = 1;
+    int prev_search_score_ = SCORE_NONE;
     bool ponder_enabled_ = false;
     bool own_book_ = false;
     bool print_uci_ = true;

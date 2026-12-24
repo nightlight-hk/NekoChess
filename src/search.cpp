@@ -1090,6 +1090,7 @@ void Searcher::set_threads(int n) {
 
 void Searcher::clear() {
     search_stop_.store(false, std::memory_order_release);
+    prev_search_score_ = SCORE_NONE;
     tt_.clear();
     for (auto& w : workers_) {
         w->clear_heuristics();
@@ -1204,7 +1205,8 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     search_stop_.store(false, std::memory_order_release);
     tb_hits_.store(0, std::memory_order_relaxed);
     print_uci_ = print_uci;
-    time_mgr_.start(limits, pos.side_to_move(), move_overhead_ms_);
+    const int game_ply = std::max(0, (pos.fullmove_number() - 1) * 2 + (pos.side_to_move() == BLACK ? 1 : 0));
+    time_mgr_.start(limits, pos.side_to_move(), game_ply, move_overhead_ms_, ponder_enabled_);
     tt_.new_search();
 
     // Enforce single-thread search for exact node limits and deterministic datagen
@@ -1365,7 +1367,12 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
         bool changed = (iter_best != prev_best);
         if (changed) stable_depths = 0;
         else ++stable_depths;
-        int score_drop = prev_score - score;
+        int score_drop_iter = (depth > 1 && std::abs(score) < SCORE_TB_WIN_IN_MAX_PLY &&
+                               std::abs(prev_score) < SCORE_TB_WIN_IN_MAX_PLY)
+                              ? (prev_score - score) : 0;
+        int score_drop_prev_search = (prev_search_score_ != SCORE_NONE &&
+                                      std::abs(score) < SCORE_TB_WIN_IN_MAX_PLY)
+                                     ? (prev_search_score_ - score) : 0;
 
         prev_best = iter_best;
         prev_score = score;
@@ -1400,7 +1407,8 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
             node_share = static_cast<double>(best_nodes) / static_cast<double>(iter_nodes);
         }
 
-        if (time_mgr_.should_stop_soft(depth, changed, stable_depths, score_drop, node_share)) break;
+        if (time_mgr_.should_stop_soft(depth, changed, stable_depths, score_drop_iter,
+                                       score_drop_prev_search, node_share)) break;
         if (time_mgr_.node_limit() > 0 && main_worker.local_nodes_ >= time_mgr_.node_limit()) break;
         if (limits.soft_nodes > 0 && main_worker.local_nodes_ >= limits.soft_nodes) break;
     }
@@ -1512,6 +1520,12 @@ SearchInfo Searcher::search(Board& pos, const SearchLimits& limits, bool print_u
     if (info.best_move == MOVE_NONE || !movegen::is_legal(pos, info.best_move)) {
         info.best_move = root_moves.moves[0];
         winning_idx = -1;
+    }
+
+    if (info.depth > 0 && std::abs(info.score) < SCORE_TB_WIN_IN_MAX_PLY) {
+        prev_search_score_ = info.score;
+    } else if (info.depth > 0) {
+        prev_search_score_ = SCORE_NONE;
     }
 
     if (print_uci_) {

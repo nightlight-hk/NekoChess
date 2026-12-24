@@ -29,7 +29,7 @@ class TimeManager {
 public:
     using Clock = std::chrono::steady_clock;
 
-    void start(const SearchLimits& limits, Color stm, int move_overhead_ms);
+    void start(const SearchLimits& limits, Color stm, int game_ply, int move_overhead_ms, bool ponder_enabled);
     void on_ponderhit();
     void stop_pondering() { pondering_.store(false, std::memory_order_release); }
     bool is_pondering() const { return pondering_.load(std::memory_order_acquire); }
@@ -37,8 +37,9 @@ public:
     int64_t elapsed_ms() const;
 
     bool should_stop_hard() const;
-    bool should_stop_soft(int depth, bool best_move_changed, int stable_depths, int score_drop,
-                          double best_move_node_share = 0.0) const;
+    bool should_stop_soft(int depth, bool best_move_changed, int stable_depths,
+                          int score_drop_iter, int score_drop_prev_search,
+                          double best_move_node_share = 0.0);
 
     int64_t remaining_hard_ms() const;
     bool is_clock_mode() const { return clock_mode_; }
@@ -58,6 +59,7 @@ private:
     int64_t soft_limit_ms_ = 0;
     int64_t hard_limit_ms_ = 0;
     uint64_t node_limit_ = 0;
+    double bm_instability_ = 0.0;
     bool unlimited_ = true;
     bool clock_mode_ = false;
 };
