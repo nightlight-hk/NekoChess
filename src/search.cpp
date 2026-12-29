@@ -55,11 +55,11 @@ inline bool delta_prunable(const Board& pos, Move m, int gap) {
 // stays occupied by the defender. Both origin squares become empty.
 // This also tests discovered checks and king recaptures without a make.
 bool can_recapture(const Board& pos, Move m) {
-    assert(move_flag(m) == FLAG_CAPTURE);
+    assert(!is_castle(m) && !is_enpassant(m) && !is_promotion(m));
     const Color us = pos.side_to_move();
     const Square target = to_sq(m);
     const Square king = pos.king_square(~us);
-    const Bitboard occ = pos.occupied() ^ bitboard::sq_bb(from_sq(m));
+    const Bitboard occ = (pos.occupied() ^ bitboard::sq_bb(from_sq(m))) | bitboard::sq_bb(target);
     Bitboard replies = pos.attackers_to(target, occ) & pos.pieces(~us);
     while (replies) {
         const Square from = bitboard::pop_lsb(replies);
@@ -1208,6 +1208,14 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
             !verifying && !is_excluded && !is_promotion(m) && !nnue::is_loaded() &&
             std::abs(alpha) < SCORE_TB_WIN_IN_MAX_PLY &&
             !Searcher::see_ge(pos, m, -80 * depth) && !pos.gives_check(m)) continue;
+#endif
+
+#ifndef NEKOCHESS_DISABLE_CHECK_SEE
+        // Skip a late quiet check only when the defender can legally take it.
+        if (picker.stage == STAGE_QUIETS && can_prune && !is_castle(m) &&
+            !verifying && !is_excluded && std::abs(alpha) < SCORE_TB_WIN_IN_MAX_PLY &&
+            depth <= 4 && nnue::is_loaded() && (gives_chk || picker.gives_check(m)) &&
+            !Searcher::see_ge(pos, m, -100 * depth) && can_recapture(pos, m)) continue;
 #endif
 
         // Singular Extensions on deep, recent, lower/exact TT move
