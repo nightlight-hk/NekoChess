@@ -1,72 +1,126 @@
-SHELL := cmd.exe
-
+# C++20 engine, C11 Fathom. Command-line CC/CXX and BUILD_DIR support cross
+# compilers and side-by-side experiments without reusing incompatible objects.
 CXX := g++
 CC := gcc
-TARGET := build/nekochess.exe
-DEBUG_TARGET := build/nekochess_debug.exe
-
-# Universal 64-bit build by default (Magic Bitboards + runtime AVX2/SSE2/NEON/scalar NNUE).
-# Pass ARCH=native for local CPU-tuned build with BMI2 PEXT.
 ARCH ?= portable
-
-SRCS := $(wildcard src/*.cpp)
-OBJS := $(patsubst src/%.cpp,build/release/%.o,$(SRCS))
-DEBUG_OBJS := $(patsubst src/%.cpp,build/debug/%.o,$(SRCS))
-
-FATHOM_SRC := src/fathom/tbprobe.c
-FATHOM_OBJ := $(if $(wildcard $(FATHOM_SRC)),build/release/tbprobe.o,)
-FATHOM_DEBUG_OBJ := $(if $(wildcard $(FATHOM_SRC)),build/debug/tbprobe.o,)
-
-ifeq ($(ARCH),native)
-    ARCH_FLAGS := -march=native -DNEKOCHESS_ENABLE_PEXT
-    FATHOM_ARCH_FLAGS := -march=native
-else
-    # Baseline x86-64 SSE2 (runs on 100% of 64-bit x86 CPUs; NNUE dispatches AVX2 at runtime)
-    ARCH_FLAGS := -march=x86-64
-    FATHOM_ARCH_FLAGS := -march=x86-64 -DTB_NO_HW_POP_COUNT
+BUILD_DIR ?= build
+TRIPLE := $(shell $(CXX) -dumpmachine)
+ZIG := $(filter zig zig.exe,$(notdir $(subst \,/,$(CXX))))
+ifneq ($(ZIG),)
+    # The static Zig runtime doesn't supply Clang's __cpu_model symbol.
+    DISPATCH_FLAGS := -DNEKOCHESS_CPUID_DISPATCH
 endif
 
-COMMON_FLAGS := -std=c++20 $(ARCH_FLAGS) -Isrc/fathom -pthread -Wall -Wextra -Wshadow -MMD -MP
-RELEASE_FLAGS := $(COMMON_FLAGS) -O3 -flto -DNDEBUG
-DEBUG_FLAGS := $(COMMON_FLAGS) -O1 -g -DDEBUG
+ifeq ($(OS),Windows_NT)
+    SHELL := cmd.exe
+    mkdir_p = if not exist "$(subst /,\,$1)" mkdir "$(subst /,\,$1)"
+    copy_exe = copy /Y "$(subst /,\,$1)" "$(subst /,\,$2)" >nul
+else
+    mkdir_p = mkdir -p "$1"
+    # Publish a new inode. Overwriting a mapped executable in place can
+    # invalidate its signature on macOS or fail with ETXTBSY on Linux.
+    copy_exe = cp "$1" "$2.tmp.$$$$" && mv -f "$2.tmp.$$$$" "$2"
+endif
+ifneq (,$(or $(findstring mingw,$(TRIPLE)),$(findstring windows,$(TRIPLE))))
+    EXE := .exe
+    ifeq ($(ZIG),)
+        RUNTIME_LIBS := -static -static-libgcc -static-libstdc++
+    endif
+endif
 
-C_RELEASE_FLAGS := -std=c11 $(FATHOM_ARCH_FLAGS) -pthread -O3 -flto -DNDEBUG -Wno-unused-parameter -Wno-sign-compare -Wno-shadow -MMD -MP
-C_DEBUG_FLAGS := -std=c11 $(FATHOM_ARCH_FLAGS) -pthread -O1 -g -DDEBUG -Wno-unused-parameter -Wno-sign-compare -Wno-shadow -MMD -MP
+ifeq ($(ARCH),native)
+    ifneq (,$(filter aarch64% arm64%,$(TRIPLE)))
+        ARCH_FLAGS := -mcpu=native
+    else
+        ARCH_FLAGS := -march=native -DNEKOCHESS_ENABLE_PEXT
+    endif
+else ifeq ($(ARCH),portable)
+    # Zig interprets hyphens in -march as feature removals. Its baseline
+    # CPU corresponds to SSE2 on x86-64 and ARMv8-A with NEON on AArch64.
+    ifneq ($(ZIG),)
+        ARCH_FLAGS := -mcpu=baseline
+    else ifneq (,$(filter x86_64% amd64%,$(TRIPLE)))
+        ARCH_FLAGS := -march=x86-64
+    else ifneq (,$(filter aarch64% arm64%,$(TRIPLE)))
+        ARCH_FLAGS := -march=armv8-a
+    endif
+    FATHOM_FLAGS := -DTB_NO_HW_POP_COUNT
+else
+    $(error ARCH must be portable or native)
+endif
 
-LDFLAGS_RELEASE := -O3 $(ARCH_FLAGS) -flto -pthread -static-libgcc -static-libstdc++
-LDFLAGS_DEBUG := -O1 -g $(ARCH_FLAGS) -pthread -static-libgcc -static-libstdc++
+RELEASE_DIR := $(BUILD_DIR)/release/$(ARCH)
+DEBUG_DIR := $(BUILD_DIR)/debug/$(ARCH)
+TARGET := $(BUILD_DIR)/nekochess$(EXE)
+DEBUG_TARGET := $(BUILD_DIR)/nekochess_debug$(EXE)
+OBJS := $(patsubst src/%.cpp,%.o,$(wildcard src/*.cpp)) tbprobe.o
+RELEASE_OBJS := $(addprefix $(RELEASE_DIR)/,$(OBJS))
+DEBUG_OBJS := $(addprefix $(DEBUG_DIR)/,$(OBJS))
+
+COMMON := $(ARCH_FLAGS) -Isrc/fathom -pthread -MMD -MP $(CPPFLAGS)
+CXX_COMMON := -std=c++20 -Wall -Wextra -Wshadow $(COMMON) $(DISPATCH_FLAGS) $(CXXFLAGS)
+C_COMMON := -std=c11 $(COMMON) $(FATHOM_FLAGS) $(CFLAGS)
+RELEASE_FLAGS ?= -O3 -flto -DNDEBUG
+DEBUG_FLAGS ?= -O1 -g -DDEBUG
+LINK := $(ARCH_FLAGS) -pthread $(LDFLAGS) $(RUNTIME_LIBS)
 
 .PHONY: all debug clean
+all: $(RELEASE_DIR)/nekochess$(EXE)
+	@$(call copy_exe,$<,$(TARGET))
 
-all: $(TARGET)
+debug: $(DEBUG_DIR)/nekochess$(EXE)
+	@$(call copy_exe,$<,$(DEBUG_TARGET))
 
-debug: $(DEBUG_TARGET)
+$(RELEASE_DIR)/nekochess$(EXE): $(RELEASE_OBJS)
+	$(CXX) $^ -o $@ $(RELEASE_FLAGS) $(LINK)
 
-$(TARGET): $(OBJS) $(FATHOM_OBJ)
-	@if not exist build mkdir build
-	$(CXX) $(OBJS) $(FATHOM_OBJ) -o $@ $(LDFLAGS_RELEASE)
+$(DEBUG_DIR)/nekochess$(EXE): $(DEBUG_OBJS)
+	$(CXX) $^ -o $@ $(DEBUG_FLAGS) $(LINK)
 
-$(DEBUG_TARGET): $(DEBUG_OBJS) $(FATHOM_DEBUG_OBJ)
-	@if not exist build mkdir build
-	$(CXX) $(DEBUG_OBJS) $(FATHOM_DEBUG_OBJ) -o $@ $(LDFLAGS_DEBUG)
+$(RELEASE_DIR) $(DEBUG_DIR):
+	@$(call mkdir_p,$@)
 
-build/release/%.o: src/%.cpp
-	@if not exist build\release mkdir build\release
-	$(CXX) $(RELEASE_FLAGS) -c $< -o $@
+$(RELEASE_DIR)/%.o: src/%.cpp Makefile | $(RELEASE_DIR)
+	$(CXX) $(CXX_COMMON) $(RELEASE_FLAGS) -c $< -o $@
 
-build/debug/%.o: src/%.cpp
-	@if not exist build\debug mkdir build\debug
-	$(CXX) $(DEBUG_FLAGS) -c $< -o $@
+$(DEBUG_DIR)/%.o: src/%.cpp Makefile | $(DEBUG_DIR)
+	$(CXX) $(CXX_COMMON) $(DEBUG_FLAGS) -c $< -o $@
 
-build/release/tbprobe.o: src/fathom/tbprobe.c
-	@if not exist build\release mkdir build\release
-	$(CC) $(C_RELEASE_FLAGS) -Isrc/fathom -c $< -o $@
+$(RELEASE_DIR)/tbprobe.o: src/fathom/tbprobe.c Makefile | $(RELEASE_DIR)
+	$(CC) $(C_COMMON) $(RELEASE_FLAGS) -c $< -o $@
 
-build/debug/tbprobe.o: src/fathom/tbprobe.c
-	@if not exist build\debug mkdir build\debug
-	$(CC) $(C_DEBUG_FLAGS) -Isrc/fathom -c $< -o $@
+$(DEBUG_DIR)/tbprobe.o: src/fathom/tbprobe.c Makefile | $(DEBUG_DIR)
+	$(CC) $(C_COMMON) $(DEBUG_FLAGS) -c $< -o $@
 
 clean:
+ifeq ($(OS),Windows_NT)
 	@if exist build rmdir /s /q build
+else
+	@rm -rf build
+endif
 
--include $(OBJS:.o=.d) $(DEBUG_OBJS:.o=.d) $(FATHOM_OBJ:.o=.d) $(FATHOM_DEBUG_OBJ:.o=.d)
+-include $(RELEASE_OBJS:.o=.d) $(DEBUG_OBJS:.o=.d)
+
+# Optional test-only position generator and referee. It shares the engine's
+# board and rules and never links into the UCI binary.
+.PHONY: positions
+positions: $(RELEASE_DIR)/positions$(EXE)
+	@$(call copy_exe,$<,$(BUILD_DIR)/positions$(EXE))
+
+$(RELEASE_DIR)/positions$(EXE): $(filter-out $(RELEASE_DIR)/main.o,$(RELEASE_OBJS)) tests/review/positions.cpp
+	$(CXX) -std=c++20 -Isrc $(CPPFLAGS) $(CXXFLAGS) $^ -o $@ $(RELEASE_FLAGS) $(LINK)
+
+.PHONY: oracle
+oracle: positions $(RELEASE_DIR)/mailbox$(EXE)
+	@$(call copy_exe,$(RELEASE_DIR)/mailbox$(EXE),$(BUILD_DIR)/mailbox$(EXE))
+
+$(RELEASE_DIR)/mailbox$(EXE): tests/review/mailbox.cpp Makefile | $(RELEASE_DIR)
+	$(CXX) -std=c++20 -Wall -Wextra $(CXXFLAGS) $< -o $@ $(RELEASE_FLAGS) $(LINK)
+
+# Observe completed worker snapshots in a separate test executable.
+.PHONY: smp
+smp: $(RELEASE_DIR)/smp$(EXE)
+	@$(call copy_exe,$<,$(BUILD_DIR)/smp$(EXE))
+
+$(RELEASE_DIR)/smp$(EXE): $(filter-out $(RELEASE_DIR)/main.o,$(RELEASE_OBJS)) tests/review/smp.cpp
+	$(CXX) -std=c++20 -Wall -Wextra -fno-access-control -Isrc $(CPPFLAGS) $(CXXFLAGS) $^ -o $@ $(RELEASE_FLAGS) $(LINK)
