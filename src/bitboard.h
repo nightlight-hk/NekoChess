@@ -60,6 +60,13 @@ inline Bitboard shift_sw(Bitboard b)    { return (b & ~FILE_A_BB) >> 9; }
 extern Bitboard KNIGHT_ATTACKS[SQUARE_NB];
 extern Bitboard KING_ATTACKS[SQUARE_NB];
 extern Bitboard PAWN_ATTACKS[COLOR_NB][SQUARE_NB];
+// A straight pawn push from outside the king's rank and diagonals
+// cannot uncover an attack, even when the pawn is pinned on its file.
+extern Bitboard SAFE_PUSH_FROM[SQUARE_NB];
+struct SliderRays {
+    Bitboard diagonal, straight;
+};
+extern SliderRays EMPTY_RAYS[SQUARE_NB];
 extern Bitboard BETWEEN_BB[SQUARE_NB][SQUARE_NB];
 extern Bitboard LINE_BB[SQUARE_NB][SQUARE_NB];
 

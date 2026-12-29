@@ -6,8 +6,7 @@
 
 namespace nekochess::eval {
 
-int PSQ_MG[PIECE_NB][SQUARE_NB];
-int PSQ_EG[PIECE_NB][SQUARE_NB];
+uint32_t PSQ[PIECE_NB][SQUARE_NB];
 int PIECE_PHASE[PIECE_TYPE_NB]    = { 0, 1, 1, 2, 4, 0 };
 int PIECE_VALUE_MG[PIECE_TYPE_NB] = { 82, 337, 365, 477, 1025, 0 };
 int PIECE_VALUE_EG[PIECE_TYPE_NB] = { 94, 281, 297, 512,  936, 0 };
@@ -167,14 +166,12 @@ void init() {
             // White: flip rank (sq ^ 56). Black: sq directly.
             int w_idx = sq ^ 56;
             int b_idx = sq;
-            PSQ_MG[make_piece(WHITE, static_cast<PieceType>(pt))][sq] =
-                PIECE_VALUE_MG[pt] + MG_TABLES[pt][w_idx];
-            PSQ_EG[make_piece(WHITE, static_cast<PieceType>(pt))][sq] =
-                PIECE_VALUE_EG[pt] + EG_TABLES[pt][w_idx];
-            PSQ_MG[make_piece(BLACK, static_cast<PieceType>(pt))][sq] =
-                PIECE_VALUE_MG[pt] + MG_TABLES[pt][b_idx];
-            PSQ_EG[make_piece(BLACK, static_cast<PieceType>(pt))][sq] =
-                PIECE_VALUE_EG[pt] + EG_TABLES[pt][b_idx];
+            auto score = [pt](int index) {
+                return pack_psq(PIECE_VALUE_MG[pt] + MG_TABLES[pt][index],
+                                PIECE_VALUE_EG[pt] + EG_TABLES[pt][index]);
+            };
+            PSQ[make_piece(WHITE, static_cast<PieceType>(pt))][sq] = score(w_idx);
+            PSQ[make_piece(BLACK, static_cast<PieceType>(pt))][sq] = score(b_idx);
         }
     }
 }
@@ -192,8 +189,8 @@ int evaluate_pesto(const Board& pos) {
 }
 
 int evaluate(const Board& pos) {
-    int raw = nnue::is_loaded() ? nnue::evaluate(pos) : evaluate_pesto(pos);
-    return std::clamp(raw, SCORE_MATED_IN_MAX_PLY + 1, SCORE_MATE_IN_MAX_PLY - 1);
+    int raw = nnue::is_loaded() ? nnue::evaluate_cached(pos) : evaluate_pesto(pos);
+    return std::clamp(raw, SCORE_TB_LOSS_IN_MAX_PLY + 1, SCORE_TB_WIN_IN_MAX_PLY - 1);
 }
 
 } // namespace nekochess::eval

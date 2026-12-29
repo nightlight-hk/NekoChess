@@ -1,9 +1,11 @@
 #pragma once
 
 #include "bitboard.h"
+#include "eval.h"
 #include "types.h"
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,25 +18,30 @@ struct State;
 
 constexpr const char* STARTPOS_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
-struct UndoInfo {
-    Move move = MOVE_NONE;
-    Piece moved_piece = NO_PIECE;
-    Piece captured_piece = NO_PIECE;
-    Square captured_sq = SQ_NONE;
-    uint8_t castling_rights = CASTLE_NONE;
-    Square ep_sq = SQ_NONE;
-    bool ep_hashed = false;
-    int halfmove_clock = 0;
-    int fullmove_number = 1;
-    int plies_from_null = 0;
-    Key hash = 0;
-    Key pawn_key = 0;
-    Key nonpawn_key[COLOR_NB] = { 0, 0 };
-    int mg[COLOR_NB] = { 0, 0 };
-    int eg[COLOR_NB] = { 0, 0 };
-    int phase = 0;
-    bool is_null = false;
+// One cache line including the side-to-move checkers. A legal side has
+// at most 16 pieces, each worth less than 1100 in either PeSTO table.
+struct PositionState {
+    Key hash;
+    Key pawn_key;
+    Key nonpawn_key[COLOR_NB];
+    Bitboard checkers;
+    int halfmove_clock;
+    int plies_from_null;
+    uint32_t psq[COLOR_NB];
 };
+static_assert(sizeof(PositionState) == 56);
+
+struct UndoInfo {
+    PositionState state;
+    Move move;  // MOVE_NONE denotes a null move
+    Piece moved_piece;
+    Piece captured_piece;
+    uint8_t castling_rights;
+    Square ep_sq;
+    bool ep_hashed;
+    uint8_t phase;
+};
+static_assert(sizeof(UndoInfo) == 64);
 
 class Board {
 public:
@@ -63,18 +70,18 @@ public:
     uint8_t castling_rights() const { return castling_rights_; }
     Square castle_rook_sq(int right_idx) const { return castle_rook_sq_[right_idx]; }
     Square ep_square() const { return ep_sq_; }
-    int halfmove_clock() const { return halfmove_clock_; }
+    int halfmove_clock() const { return state_.halfmove_clock; }
     int fullmove_number() const { return fullmove_number_; }
-    Key hash() const { return hash_; }
-    Key pawn_key() const { return pawn_key_; }
-    Key nonpawn_key(Color c) const { return nonpawn_key_[c]; }
-    Key tt_key() const;
+    Key hash() const { return state_.hash; }
+    Key pawn_key() const { return state_.pawn_key; }
+    Key nonpawn_key(Color c) const { return state_.nonpawn_key[c]; }
+    Key tt_key(int tablebase_pieces = 0) const;
     bool has_legal_ep() const;
     bool is_chess960() const { return chess960_; }
     void set_chess960(bool c960) { chess960_ = c960; }
 
-    int mg_score(Color c) const { return mg_[c]; }
-    int eg_score(Color c) const { return eg_[c]; }
+    int mg_score(Color c) const { return eval::mg_of(state_.psq[c]); }
+    int eg_score(Color c) const { return eval::eg_of(state_.psq[c]); }
     int game_phase() const { return phase_; }
 
     // Attack / check helpers
@@ -83,17 +90,21 @@ public:
     bool is_square_attacked(Square sq, Color by_color) const {
         return is_square_attacked(sq, by_color, occupied());
     }
-    Bitboard checkers() const { return checkers_to(stm_); }
+    Bitboard checkers() const { return state_.checkers; }
     Bitboard checkers_to(Color side) const;
-    bool in_check() const { return is_square_attacked(king_sq_[stm_], ~stm_); }
+    Bitboard slider_blockers(Square king, Color sliders, Color blockers) const;
+    bool in_check() const { return state_.checkers != 0; }
     bool gives_check(Move m) const;
 
     bool has_non_pawn_material(Color c) const {
-        return (pieces(c, KNIGHT) | pieces(c, BISHOP) | pieces(c, ROOK) | pieces(c, QUEEN)) != 0;
+        return (pieces(c) & ~(pieces(PAWN) | pieces(KING))) != 0;
     }
 
     // Draw helpers
     bool is_repetition(int search_ply) const;
+    bool follows_root(Key key) const {
+        return undo_stack_.size() >= 2 && undo_stack_[undo_stack_.size() - 2].state.hash == key;
+    }
     bool is_insufficient_material() const;
     Key compute_hash() const;
     bool verify_consistency() const;
@@ -107,6 +118,13 @@ public:
     nnue::State* nnue_state() { return nnue_state_; }
     const nnue::State* nnue_state() const { return nnue_state_; }
 
+    void set_helper_root(const Board& root);
+    void reserve_search_plies() {
+        // An incremental position grows by one or two moves between searches.
+        // Round the history up in blocks so each turn needn't copy the full game.
+        const std::size_t needed = undo_stack_.size() + MAX_PLY;
+        if (needed > undo_stack_.capacity()) undo_stack_.reserve((needed + 31) / 32 * 32);
+    }
     int undo_count() const { return static_cast<int>(undo_stack_.size()); }
 
     static constexpr int right_index(CastlingRight cr) {
@@ -123,8 +141,10 @@ private:
     void clear();
     void put_piece(Piece p, Square sq);
     void remove_piece(Square sq);
+    void move_piece(Piece moved, Square from, Square to);
+    UndoInfo& save_state(Move m, Piece moved);
     void update_castling_masks();
-    Key castling_hash() const;
+    Key castling_hash(uint8_t rights) const;
 
     Bitboard pieces_bb_[PIECE_TYPE_NB] = {};
     Bitboard color_bb_[COLOR_NB] = {};
@@ -137,17 +157,10 @@ private:
     uint8_t castling_rights_mask_[SQUARE_NB];
     Square ep_sq_ = SQ_NONE;
     bool ep_hashed_ = false;
-    int halfmove_clock_ = 0;
     int fullmove_number_ = 1;
-    int plies_from_null_ = 0;
     bool chess960_ = false;
-    Key hash_ = 0;
-    Key pawn_key_ = 0;
-    Key nonpawn_key_[COLOR_NB] = { 0, 0 };
-
-    int mg_[COLOR_NB] = { 0, 0 };
-    int eg_[COLOR_NB] = { 0, 0 };
-    int phase_ = 0;
+    PositionState state_{};
+    uint8_t phase_ = 0;
 
     std::vector<UndoInfo> undo_stack_;
 

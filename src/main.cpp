@@ -6,9 +6,11 @@
 #include "uci.h"
 #include "zobrist.h"
 
+#include <charconv>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 int main(int argc, char* argv[]) {
     nekochess::bitboard::init();
@@ -20,6 +22,19 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[1];
         if (arg == "--selftest") {
             return nekochess::uci::run_selftest();
+        } else if (arg == "--hash-mb") {
+            // Many generator processes can start before any GUI overrides
+            // the hash. Size the first allocation from the explicit request.
+            const std::string_view value = argc == 3 ? argv[2] : "";
+            int mb = 0;
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, mb);
+            if (result.ec != std::errc{} || result.ptr != end || mb < 1 || mb > 4096) {
+                std::cerr << "Usage: nekochess --hash-mb <1..4096>\n";
+                return 2;
+            }
+            nekochess::uci::loop(mb);
+            return 0;
         } else if (arg == "--bench") {
             int depth = (argc >= 3) ? std::atoi(argv[2]) : 11;
             int threads = (argc >= 4) ? std::atoi(argv[3]) : 1;

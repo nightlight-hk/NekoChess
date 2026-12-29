@@ -8,39 +8,156 @@
 #include "syzygy.h"
 
 #include <algorithm>
-#include <atomic>
+#include <charconv>
+#include <condition_variable>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <cstdint>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 
 namespace nekochess::uci {
 
 namespace {
 
+// Read through the next newline without waiting for another UCI command.
+// fgets includes a newline when present. The extra nonzero fill lets the
+// final, unterminated line preserve embedded zeros like std::getline.
+bool read_command(std::string& line) {
+    line.clear();
+    char block[2048];
+    for (;;) {
+        std::memset(block, ' ', sizeof(block));
+        if (!std::fgets(block, sizeof(block), stdin))
+            return !line.empty() && std::feof(stdin);
+        const auto nl = static_cast<const char*>(std::memchr(block, '\n', sizeof(block)));
+        if (nl) {
+            line.append(block, nl - block);
+            return true;
+        }
+        const char* end = block + sizeof(block) - 1;
+        while (*end) --end; // find the terminator written by fgets
+        line.append(block, end - block);
+    }
+}
+
 bool g_chess960 = false;
 
-int evaluate_detached(Board pos) {
-    if (nnue::is_loaded()) {
-        nnue::State st;
-        st.reset(pos, *nnue::current_network());
-        pos.attach_nnue(&st);
-        return eval::evaluate(pos);
+// One persistent search thread. Only the UCI thread submits jobs. It must
+// wait for idle before changing the root, options, network or tablebases.
+class SearchTask {
+    Searcher& searcher_;
+    Board& root_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    SearchLimits limits_;
+    AnalysisReply analysis_;
+    bool busy_ = false;
+    bool quit_ = false;
+    std::thread thread_;
+
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            changed_.wait(lock, [this] { return busy_ || quit_; });
+            if (quit_) return;
+            lock.unlock();
+            // A single worker has no pending helper votes to resolve.
+            const bool snapshot = limits_.infinite && searcher_.threads() == 1;
+            searcher_.search(root_, limits_, true, snapshot ? &analysis_ : nullptr);
+            lock.lock();
+            busy_ = false;
+            changed_.notify_one();
+        }
     }
-    return eval::evaluate(pos);
+
+public:
+    SearchTask(Searcher& searcher, Board& root)
+        : searcher_(searcher), root_(root), thread_([this] { run(); }) {}
+
+    void start(const SearchLimits& limits) {
+        // Start charging before dispatch. A stop or ponderhit can arrive
+        // immediately after start returns, even before run wakes up.
+        if (!searcher_.prepare_search(root_, limits)) {
+            // Book, terminal, forced clock move or no spendable time.
+            searcher_.search(root_, limits);
+            return;
+        }
+        {
+            std::lock_guard lock(mutex_);
+            limits_ = limits;
+            analysis_ = {};
+            busy_ = true;
+        }
+        changed_.notify_one();
+    }
+
+    void stop(bool explicit_stop = false) {
+        std::unique_lock lock(mutex_);
+        if (!busy_) return;
+        searcher_.stop();
+        if (explicit_stop && limits_.infinite && searcher_.threads() == 1) {
+            // A descheduled worker can take tens of milliseconds to wake.
+            // Send the last completed reply while it unwinds, then wait
+            // for the board to be safe to reuse before accepting another job.
+            std::lock_guard output_lock(output_mutex);
+            if (!analysis_.sent && !analysis_.text.empty()) {
+                std::cout << "bestmove " << analysis_.text << "\n" << std::flush;
+                analysis_.sent = true;
+            }
+        }
+        changed_.wait(lock, [this] { return !busy_; });
+    }
+
+    ~SearchTask() {
+        stop();
+        {
+            std::lock_guard lock(mutex_);
+            quit_ = true;
+        }
+        changed_.notify_one();
+        thread_.join();
+    }
+};
+
+// Validate a suffix as a transaction on the idle, detached UCI board.
+bool read_moves(Board& pos, std::istringstream& iss) {
+    const int start = pos.undo_count();
+    std::string token;
+    while (iss >> token) {
+        Move m = pos.uci_to_move(token);
+        if (m == MOVE_NONE) {
+            while (pos.undo_count() > start) pos.unmake_move();
+            std::cerr << "info string Illegal move in position command: " << token << "\n" << std::flush;
+            return false;
+        }
+        pos.make_move(m);
+    }
+    return true;
 }
 
-void join_search(std::thread& t, Searcher& searcher) {
-    if (t.joinable()) {
-        searcher.stop();
-        t.join();
+void cmd_position(Board& pos, Board& candidate, std::istringstream& iss,
+                  std::string& line, std::string& prefix) {
+    // Reuse only a complete command that contained "moves". The FEN,
+    // clocks and complete move history must match at a token boundary.
+    line.resize(line.find_last_not_of(" \t\r") + 1);
+    if (!prefix.empty() && line.starts_with(prefix)) {
+        if (line.size() == prefix.size()) return;
+        if (line[prefix.size()] == ' ' || line[prefix.size()] == '\t') {
+            if (iss.seekg(static_cast<std::streamoff>(prefix.size()))) {
+                if (read_moves(pos, iss)) prefix.swap(line);
+            }
+            return;
+        }
     }
-}
 
-void cmd_position(Board& pos, std::istringstream& iss) {
     std::string token;
     if (!(iss >> token)) return;
 
@@ -57,38 +174,59 @@ void cmd_position(Board& pos, std::istringstream& iss) {
         return;
     }
 
-    if (!pos.set_fen(fen, g_chess960)) {
+    // Commit only a complete legal position. An invalid FEN must never
+    // leave the live UCI board half-filled for the next command.
+    if (!candidate.set_fen(fen, g_chess960)) {
         std::cerr << "info string Invalid FEN: " << fen << "\n" << std::flush;
         return;
     }
 
-    if (token == "moves") {
-        while (iss >> token) {
-            Move m = pos.uci_to_move(token);
-            if (m == MOVE_NONE) {
-                std::cerr << "info string Illegal move in position command: " << token << "\n" << std::flush;
-                break;
-            }
-            pos.make_move(m);
-        }
-    }
+    const bool moves = token == "moves";
+    if (moves && !read_moves(candidate, iss)) return;
+    // Reuse both history buffers. set_fen clears the spare board on
+    // each replay, including after an invalid position or move.
+    std::swap(pos, candidate);
+    if (moves) prefix.swap(line);
+    else prefix.clear();
 }
 
-SearchLimits parse_go(std::istringstream& iss) {
+SearchLimits parse_go(std::istringstream& iss, Color side) {
     SearchLimits limits;
     std::string token;
+    // Negative time can be reported after a flag. Do not interpret it as
+    // "unspecified", or parse a negative node count as a huge unsigned limit.
+    bool immediate = false;
+    auto number = [&](auto& out, bool positive = false) {
+        using T = std::remove_reference_t<decltype(out)>;
+        std::string arg;
+        iss >> arg;
+        uint64_t value = 0;
+        const char* first = arg.data();
+        const char* last = first + arg.size();
+        if (first != last && *first == '+') ++first;
+        const auto [end, error] = std::from_chars(first, last, value);
+        if (error != std::errc{} || end != last) value = 0;
+        out = static_cast<T>(std::min<uint64_t>(value, std::numeric_limits<T>::max()));
+        if (positive && !out) immediate = true;
+    };
     while (iss >> token) {
-        if (token == "movetime")       iss >> limits.movetime;
-        else if (token == "wtime")     iss >> limits.wtime;
-        else if (token == "btime")     iss >> limits.btime;
-        else if (token == "winc")      iss >> limits.winc;
-        else if (token == "binc")      iss >> limits.binc;
-        else if (token == "movestogo") iss >> limits.movestogo;
-        else if (token == "depth")     iss >> limits.depth;
-        else if (token == "nodes")     iss >> limits.nodes;
-        else if (token == "mate")      iss >> limits.mate;
-        else if (token == "infinite")  limits.infinite = true;
-        else if (token == "ponder")    limits.ponder = true;
+        if (token == "movetime")        number(limits.movetime);
+        else if (token == "wtime")      number(limits.wtime);
+        else if (token == "btime")      number(limits.btime);
+        else if (token == "winc")       number(limits.winc);
+        else if (token == "binc")       number(limits.binc);
+        else if (token == "movestogo")  number(limits.movestogo);
+        else if (token == "depth")      number(limits.depth, true);
+        else if (token == "nodes")      number(limits.nodes, true);
+        else if (token == "soft_nodes") number(limits.soft_nodes, true);
+        else if (token == "mate")       number(limits.mate, true);
+        else if (token == "infinite")   limits.infinite = true;
+        else if (token == "ponder")     limits.ponder = true;
+    }
+    const int my_time = side == WHITE ? limits.wtime : limits.btime;
+    if (immediate || (limits.has_clock() && my_time < 0 && limits.movetime < 0 &&
+                      !limits.depth && !limits.mate && !limits.nodes && !limits.soft_nodes)) {
+        limits.movetime = 0;
     }
     return limits;
 }
@@ -123,7 +261,9 @@ void cmd_setoption(Searcher& searcher, Board& pos, std::istringstream& iss) {
         try {
             int t = std::stoi(value);
             searcher.set_threads(t);
-        } catch (...) {}
+        } catch (const std::exception&) {
+            std::cout << "info string Unable to set Threads, using " << searcher.threads() << "\n" << std::flush;
+        }
     } else if (lname == "uci_chess960") {
         g_chess960 = (lower(value) == "true");
         pos.set_chess960(g_chess960);
@@ -193,8 +333,7 @@ void run_bench(int depth, int threads) {
         "6k1/5pp1/p2p3p/1p1P4/2p1r3/P1P2P2/1P2R1PP/6K1 w - - 0 30",
     };
 
-    Searcher searcher;
-    searcher.set_hash_mb(64);
+    Searcher searcher(64);
     searcher.set_threads(threads);
     Board pos;
     SearchLimits limits;
@@ -293,7 +432,7 @@ int run_selftest() {
         std::cerr << "FAIL: NNUE selftest\n";
         ++failures;
     } else {
-        std::cout << "PASS: NNUE SCReLU AVX2 overflow & incremental/Finny selftest\n";
+        std::cout << "PASS: NNUE SCReLU " << nnue::active_simd_backend() << " overflow & incremental/Finny selftest\n";
     }
 
     // 4. Incremental Zobrist & PeSTO consistency via Kiwipete perft(3)
@@ -348,22 +487,24 @@ int run_selftest() {
     return failures == 0 ? 0 : 1;
 }
 
-void loop() {
-    Board pos; // Detached during game replay; worker owns and resets its own nnue::State
-    Searcher searcher;
-    std::thread search_thread;
+void loop(int initial_hash_mb) {
+    std::string prefix;
+    Board pos, candidate; // Always detached when processing position commands.
+    Searcher searcher(static_cast<size_t>(initial_hash_mb));
+    SearchTask task(searcher, pos);
 
     std::string line;
-    while (std::getline(std::cin, line)) {
+    while (read_command(line)) {
         if (line.empty()) continue;
         std::istringstream iss(line);
         std::string cmd;
         if (!(iss >> cmd)) continue;
 
         if (cmd == "uci") {
+            std::lock_guard<std::mutex> lock(output_mutex);
             std::cout << "id name NekoChess\n"
                       << "id author NightCat\n"
-                      << "option name Hash type spin default 128 min 1 max 4096\n"
+                      << "option name Hash type spin default " << initial_hash_mb << " min 1 max 4096\n"
                       << "option name Threads type spin default 1 min 1 max 256\n"
                       << "option name Move Overhead type spin default 20 min 0 max 5000\n"
                       << "option name Ponder type check default false\n"
@@ -375,19 +516,22 @@ void loop() {
                       << "option name EvalFile type string default <empty>\n"
                       << "uciok\n" << std::flush;
         } else if (cmd == "isready") {
+            std::lock_guard<std::mutex> lock(output_mutex);
             std::cout << "readyok\n" << std::flush;
         } else if (cmd == "ucinewgame") {
-            join_search(search_thread, searcher);
+            task.stop();
+            prefix.clear();
             searcher.clear();
             pos.set_fen(STARTPOS_FEN, g_chess960);
         } else if (cmd == "setoption") {
-            join_search(search_thread, searcher);
+            task.stop();
+            prefix.clear();
             cmd_setoption(searcher, pos, iss);
         } else if (cmd == "position") {
-            join_search(search_thread, searcher);
-            cmd_position(pos, iss);
+            task.stop();
+            cmd_position(pos, candidate, iss, line, prefix);
         } else if (cmd == "go") {
-            join_search(search_thread, searcher);
+            task.stop();
             std::string first_tok;
             std::streampos saved = iss.tellg();
             if (iss >> first_tok && first_tok == "perft") {
@@ -401,47 +545,43 @@ void loop() {
             } else {
                 iss.clear();
                 iss.seekg(saved);
-                SearchLimits limits = parse_go(iss);
-                Board search_pos = pos;
-                searcher.prepare_search(search_pos, limits);
-                search_thread = std::thread([&searcher, search_pos, limits]() mutable {
-                    searcher.search(search_pos, limits, true);
-                });
+                task.start(parse_go(iss, pos.side_to_move()));
             }
         } else if (cmd == "ponderhit") {
             searcher.ponderhit();
         } else if (cmd == "stop") {
-            join_search(search_thread, searcher);
+            task.stop(true);
         } else if (cmd == "quit") {
-            join_search(search_thread, searcher);
+            task.stop();
             break;
         } else if (cmd == "d") {
-            join_search(search_thread, searcher);
+            task.stop();
             std::cout << pos.pretty()
                       << "Polyglot: 0x" << std::hex << book::polyglot_hash(pos) << std::dec << "\n"
-                      << "Eval: " << evaluate_detached(pos) << " cp\n" << std::flush;
+                      << "Eval: " << eval::evaluate(pos) << " cp\n" << std::flush;
         } else if (cmd == "eval") {
-            join_search(search_thread, searcher);
-            std::cout << evaluate_detached(pos) << " cp\n" << std::flush;
+            task.stop();
+            std::cout << eval::evaluate(pos) << " cp\n" << std::flush;
         } else if (cmd == "perft") {
-            join_search(search_thread, searcher);
+            task.stop();
             int depth = 1;
             iss >> depth;
             uint64_t n = movegen::perft(pos, depth);
             std::cout << n << "\n" << std::flush;
         } else if (cmd == "bench") {
-            join_search(search_thread, searcher);
+            task.stop();
             int depth = 11;
             int threads = 1;
             iss >> depth >> threads;
             run_bench(depth, threads);
         } else if (cmd == "selftest") {
-            join_search(search_thread, searcher);
+            task.stop();
             run_selftest();
+            std::cout.flush();
         }
     }
 
-    join_search(search_thread, searcher);
+    task.stop();
     syzygy::free();
 }
 

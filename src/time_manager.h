@@ -35,6 +35,8 @@ public:
     bool is_pondering() const { return pondering_.load(std::memory_order_acquire); }
 
     int64_t elapsed_ms() const;
+    int64_t wall_elapsed_ms() const { return (now_ns() - search_start_ns_) / 1000000; }
+    bool timed() const { return !unlimited_; }
 
     bool should_stop_hard() const;
     bool should_stop_soft(int depth, bool best_move_changed, int stable_depths,
@@ -48,14 +50,17 @@ public:
     uint64_t node_limit() const { return node_limit_; }
 
 private:
+    friend struct SearchWorker;
     static int64_t now_ns() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
                    Clock::now().time_since_epoch())
             .count();
     }
 
+    int64_t search_start_ns_ = 0;
     std::atomic<int64_t> start_ns_{ 0 };
     std::atomic<bool> pondering_{ false };
+    int64_t min_soft_ms_ = 0;
     int64_t soft_limit_ms_ = 0;
     int64_t hard_limit_ms_ = 0;
     uint64_t node_limit_ = 0;

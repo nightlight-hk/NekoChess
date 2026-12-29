@@ -22,8 +22,16 @@ struct MoveList {
 };
 
 void generate_legal(const Board& pos, MoveList& list);
-void generate_noisy(const Board& pos, MoveList& list);  // Legal captures + promotions (all evasions if in check)
-void generate_quiets(const Board& pos, MoveList& list); // Legal non-captures, non-promotions (incl. castling)
+// Legal captures and promotions, or all evasions in check. The picker can
+// carry the returned pin mask into the quiet stage of the same position.
+Bitboard generate_noisy(const Board& pos, MoveList& list);
+// The picker may retain a prefix of deferred captures in the same buffer.
+void generate_quiets(const Board& pos, MoveList& list, int keep = 0);
+void generate_quiets(const Board& pos, MoveList& list, int keep, Bitboard pinned);
+// Only when no friendly blocker can uncover check. Returns direct
+// checking quiets and all legal castles (the caller checks the rook).
+void generate_check_candidates(const Board& pos, MoveList& list, int keep, Bitboard pinned,
+                               const Bitboard (&direct)[PIECE_TYPE_NB]);
 bool is_legal(const Board& pos, Move m);
 bool has_legal_move(const Board& pos);
 bool run_is_legal_selftest();

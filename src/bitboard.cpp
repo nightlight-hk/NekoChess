@@ -8,6 +8,8 @@ namespace nekochess::bitboard {
 Bitboard KNIGHT_ATTACKS[SQUARE_NB];
 Bitboard KING_ATTACKS[SQUARE_NB];
 Bitboard PAWN_ATTACKS[COLOR_NB][SQUARE_NB];
+Bitboard SAFE_PUSH_FROM[SQUARE_NB];
+SliderRays EMPTY_RAYS[SQUARE_NB];
 Bitboard BETWEEN_BB[SQUARE_NB][SQUARE_NB];
 Bitboard LINE_BB[SQUARE_NB][SQUARE_NB];
 
@@ -166,6 +168,9 @@ void init() {
             }
         }
         KING_ATTACKS[s] = kg;
+        EMPTY_RAYS[s] = {ray_attacks(sq, 0, BISHOP_DF, BISHOP_DR, 4),
+                         ray_attacks(sq, 0, ROOK_DF, ROOK_DR, 4)};
+        SAFE_PUSH_FROM[s] = ~((RANK_1_BB << (8 * r)) | EMPTY_RAYS[s].diagonal);
 
         PAWN_ATTACKS[WHITE][s] = shift_ne(b) | shift_nw(b);
         PAWN_ATTACKS[BLACK][s] = shift_se(b) | shift_sw(b);

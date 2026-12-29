@@ -3,6 +3,7 @@
 #include "types.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 
 namespace nekochess {
@@ -70,49 +71,80 @@ struct DirtyPiece {
 
 struct alignas(64) Accumulator {
     int16_t values[COLOR_NB][HIDDEN_SIZE];
+};
+
+struct AccumulatorFrame {
     bool computed[COLOR_NB] = { false, false };
     DirtyPiece dirty;
 };
 
 struct FinnyEntry {
     alignas(64) int16_t values[HIDDEN_SIZE];
-    Bitboard pieces_bb[PIECE_TYPE_NB] = {};
-    Bitboard color_bb[COLOR_NB] = {};
+    // The 12 colored masks fit in the same two cache lines as the old
+    // type/color masks and validity flag. Refresh writes only changed masks.
+    Bitboard by_piece[PIECE_NB] = {};
     bool initialized = false;
 };
+static_assert(sizeof(FinnyEntry) == HIDDEN_SIZE * sizeof(int16_t) + 128);
 
 struct FinnyTable {
     FinnyEntry entries[COLOR_NB][2][KING_BUCKETS]; // [perspective][mirror][bucket]
-    void reset(const Network& net);
+    void reset();
 };
 
 struct State {
-    Accumulator stack[MAX_PLY + 8];
+    // Retain all move deltas. Only the recent values need to be resident.
+    // On unwinding past an eviction, ensure_computed rebuilds from Finny.
+    static constexpr int CACHE_SIZE = 16;
+    static constexpr int MAX_CHAIN = 4;
+    static_assert(CACHE_SIZE > MAX_CHAIN);
+    AccumulatorFrame stack[MAX_PLY + 8];
     int top = 0;
+    uint64_t finny_epoch = 0;
+    Accumulator cache[CACHE_SIZE];
     FinnyTable finny;
 
+    int16_t* values(int ply, Color side) { return cache[ply % CACHE_SIZE].values[side]; }
     void reset(const Board& pos, const Network& net);
-    void push_lazy(const DirtyPiece& dp);
+    // Caller fills the king squares, counts and all counted elements.
+    DirtyPiece& push_lazy();
     void pop();
+    bool try_propagate(const Network& net, Color perspective);
     void ensure_computed(const Network& net, Color perspective, const Board& pos);
     void refresh_perspective(const Network& net, Color perspective, Square king_sq,
                              const Bitboard pieces_bb[PIECE_TYPE_NB],
                              const Bitboard color_bb[COLOR_NB]);
-    void recompute_full(const Network& net, Color perspective, Square king_sq,
+    static void recompute_full(const Network& net, Color perspective, Square king_sq,
                         const Bitboard pieces_bb[PIECE_TYPE_NB],
                         const Bitboard color_bb[COLOR_NB],
                         int16_t out[HIDDEN_SIZE]);
 };
 
+// Each piece starts at a multiple of 64 rows. The six low bits
+// encode the file/rank reflections. A single lookup and XOR map
+// a square, including king moves within the same mirrored bucket.
+struct FeatureBases {
+    uint16_t rows[COLOR_NB][SQUARE_NB][PIECE_NB]{};
+
+    constexpr FeatureBases() {
+        for (Color side : {WHITE, BLACK}) {
+            for (int king = 0; king < SQUARE_NB; ++king) {
+                Square rel = relative_square(side, static_cast<Square>(king));
+                int flip = (side == BLACK ? 56 : 0) ^ (file_of(rel) >= 4 ? 7 : 0);
+                for (int i = 0; i < PIECE_NB; ++i) {
+                    Piece pc = static_cast<Piece>(i);
+                    int piece = type_of(pc) + (color_of(pc) == side ? 0 : 6);
+                    rows[side][king][i] = KING_BUCKET[rel] * INPUT_SIZE + 64 * piece + flip;
+                }
+            }
+        }
+    }
+};
+static_assert(KING_BUCKETS * INPUT_SIZE <= 65536);
+inline constexpr FeatureBases FEATURE_BASES{};
+
 inline int feature_index(Color perspective, Square king_sq, Piece p, Square sq) {
-    Square rel_king = relative_square(perspective, king_sq);
-    bool mirror = file_of(rel_king) >= 4;
-    int bucket = KING_BUCKET[rel_king];
-    Square rel_sq = relative_square(perspective, sq);
-    if (mirror) rel_sq = flip_file(rel_sq);
-    int rel_color = (color_of(p) == perspective) ? 0 : 1;
-    int pt = static_cast<int>(type_of(p));
-    return bucket * INPUT_SIZE + rel_color * 384 + pt * 64 + static_cast<int>(rel_sq);
+    return FEATURE_BASES.rows[perspective][king_sq][p] ^ sq;
 }
 
 inline int output_bucket(int piece_count) {
@@ -130,6 +162,7 @@ const Network* current_network();
 const char* active_simd_backend();
 
 int evaluate(const Board& pos);
+int evaluate_cached(const Board& pos);
 int forward_scalar(const int16_t stm_acc[HIDDEN_SIZE],
                    const int16_t ntm_acc[HIDDEN_SIZE],
                    const int16_t out_weights[2 * HIDDEN_SIZE],

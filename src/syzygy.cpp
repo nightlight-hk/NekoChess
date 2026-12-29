@@ -27,7 +27,7 @@ PieceType fathom_promo_to_pt(unsigned promo) {
 
 unsigned ep_arg(const Board& pos) {
     Square ep = pos.ep_square();
-    return (ep == SQ_NONE) ? 0u : static_cast<unsigned>(ep);
+    return ep != SQ_NONE && pos.has_legal_ep() ? static_cast<unsigned>(ep) : 0u;
 }
 
 } // namespace
@@ -39,8 +39,12 @@ bool init(const std::string& path) {
     }
     bool ok = tb_init(path.c_str());
     int largest = ok ? static_cast<int>(TB_LARGEST) : 0;
+    if (largest < 3) {
+        tb_free(); // Also release a path with no usable tables.
+        return false;
+    }
     g_max_pieces.store(largest, std::memory_order_release);
-    return largest >= 3;
+    return true;
 }
 
 void free() {
@@ -82,7 +86,7 @@ bool probe_wdl(const Board& pos, int& out_wdl) {
 bool probe_root_dtz(const Board& pos, Move& out_move, int& out_score) {
     int max_p = g_max_pieces.load(std::memory_order_acquire);
     if (max_p < 3) return false;
-    if (pos.castling_rights() != 0) return false;
+    if (pos.castling_rights() != 0 || pos.halfmove_clock() >= 100) return false;
     if (bitboard::popcount(pos.occupied()) > max_p) return false;
 
     unsigned res = tb_probe_root(

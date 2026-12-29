@@ -55,20 +55,12 @@ uint64_t polyglot_hash(const Board& pos) {
     if (cr & CASTLE_BK) h ^= POLYGLOT_RANDOM64[770];
     if (cr & CASTLE_BQ) h ^= POLYGLOT_RANDOM64[771];
 
-    // En passant: ONLY hashed if an enemy (side-to-move) pawn can legally be adjacent
-    // on the double-pushed pawn's rank (per official Polyglot spec).
+    // Polyglot uses geometric adjacency, even if the pawn is pinned.
     Square ep = pos.ep_square();
     if (ep != SQ_NONE) {
-        int ef = file_of(ep);
         Color stm = pos.side_to_move();
-        int pawn_rank = (stm == WHITE) ? 4 : 3; // rank 5 for white to capture, rank 4 for black
-        Piece our_pawn = make_piece(stm, PAWN);
-        bool has_adj_pawn = false;
-        if (ef > 0 && pos.piece_on(make_square(ef - 1, pawn_rank)) == our_pawn) has_adj_pawn = true;
-        if (ef < 7 && pos.piece_on(make_square(ef + 1, pawn_rank)) == our_pawn) has_adj_pawn = true;
-        if (has_adj_pawn) {
-            h ^= POLYGLOT_RANDOM64[772 + ef];
-        }
+        if (bitboard::pawn_attacks(~stm, ep) & pos.pieces(stm, PAWN))
+            h ^= POLYGLOT_RANDOM64[772 + file_of(ep)];
     }
 
     // Turn: XORed when WHITE to move
@@ -79,7 +71,9 @@ uint64_t polyglot_hash(const Board& pos) {
     return h;
 }
 
-Move decode_polyglot_move(const Board& pos, uint16_t pg_move) {
+static Move match_move(const movegen::MoveList& list, uint16_t pg_move) {
+    // Bit 15 is unused. Promotion fields 5..7 do not encode a piece.
+    if ((pg_move >> 12) > 4) return MOVE_NONE;
     int to_file   = pg_move & 0x7;
     int to_rank   = (pg_move >> 3) & 0x7;
     int from_file = (pg_move >> 6) & 0x7;
@@ -95,54 +89,53 @@ Move decode_polyglot_move(const Board& pos, uint16_t pg_move) {
     else if (promo == 3) promo_pt = ROOK;
     else if (promo == 4) promo_pt = QUEEN;
 
-    movegen::MoveList list;
-    movegen::generate_legal(pos, list);
-    for (int i = 0; i < list.count; ++i) {
-        Move m = list.moves[i];
-        if (from_sq(m) != from) continue;
-        if (promo_pt != PT_NONE) {
-            if (is_promotion(m) && promo_piece_type(m) == promo_pt && to_sq(m) == to) return m;
-        } else if (is_castle(m)) {
-            // Polyglot always encodes castling as king -> rook square (e1h1, e1a1, e8h8, e8a8)
-            if (to_sq(m) == to) return m;
-        } else {
-            if (!is_promotion(m) && to_sq(m) == to) return m;
-        }
+    // Polyglot and the engine both encode castling as king to rook.
+    for (Move m : list) {
+        if (from_sq(m) != from || to_sq(m) != to) continue;
+        if ((is_promotion(m) ? promo_piece_type(m) : PT_NONE) == promo_pt) return m;
     }
     return MOVE_NONE;
 }
 
+Move decode_polyglot_move(const Board& pos, uint16_t pg_move) {
+    movegen::MoveList list;
+    movegen::generate_legal(pos, list);
+    return match_move(list, pg_move);
+}
+
 bool PolyglotBook::load(const std::string& path) {
-    entries_.clear();
+    clear();
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return false;
     std::streamsize bytes = in.tellg();
     if (bytes <= 0 || (bytes % 16) != 0) return false;
     in.seekg(0, std::ios::beg);
 
-    size_t count = static_cast<size_t>(bytes / 16);
-    std::vector<uint8_t> raw(static_cast<size_t>(bytes));
-    if (!in.read(reinterpret_cast<char*>(raw.data()), bytes)) return false;
-
-    entries_.reserve(count);
-    for (size_t i = 0; i < count; ++i) {
-        const uint8_t* p = raw.data() + i * 16;
-        Entry e;
-        e.key    = read_be64(p);
-        e.move   = read_be16(p + 8);
-        e.weight = read_be16(p + 10);
-        e.learn  = read_be32(p + 12);
-        entries_.push_back(e);
+    // Standard books are already sorted. Decode in blocks without keeping a
+    // second book-sized byte buffer or paying for a redundant stable sort.
+    uint8_t block[16384];
+    bool sorted = true;
+    std::vector<Entry> entries;
+    entries.reserve(static_cast<size_t>(bytes / 16));
+    while (bytes > 0) {
+        const auto size = std::min<std::streamsize>(bytes, sizeof(block));
+        if (!in.read(reinterpret_cast<char*>(block), size)) return false;
+        for (const uint8_t* p = block; p < block + size; p += 16) {
+            const Entry e{read_be64(p), read_be16(p + 8), read_be16(p + 10), read_be32(p + 12)};
+            if (!entries.empty() && entries.back().key > e.key) sorted = false;
+            entries.push_back(e);
+        }
+        bytes -= size;
     }
-
-    // Ensure sorted by key in case a custom book is unsorted
-    std::stable_sort(entries_.begin(), entries_.end(),
-                     [](const Entry& a, const Entry& b) { return a.key < b.key; });
+    if (!sorted)
+        std::stable_sort(entries.begin(), entries.end(),
+                         [](const Entry& a, const Entry& b) { return a.key < b.key; });
+    entries_.swap(entries);
     return true;
 }
 
 void PolyglotBook::clear() {
-    entries_.clear();
+    std::vector<Entry>().swap(entries_);
 }
 
 Move PolyglotBook::probe(const Board& pos, int max_fullmove, bool pick_best) const {
@@ -153,14 +146,17 @@ Move PolyglotBook::probe(const Board& pos, int max_fullmove, bool pick_best) con
     uint64_t key = polyglot_hash(pos);
     auto it = std::lower_bound(entries_.begin(), entries_.end(), key,
                                [](const Entry& e, uint64_t k) { return e.key < k; });
+    if (it == entries_.end() || it->key != key) return MOVE_NONE;
 
+    movegen::MoveList legal;
+    movegen::generate_legal(pos, legal);
     struct Candidate { Move move; uint16_t weight; };
     std::vector<Candidate> cands;
-    uint32_t total_weight = 0;
+    uint64_t total_weight = 0;
 
     for (; it != entries_.end() && it->key == key; ++it) {
         if (it->weight == 0) continue;
-        Move m = decode_polyglot_move(pos, it->move);
+        Move m = match_move(legal, it->move);
         if (m != MOVE_NONE) {
             cands.push_back({ m, it->weight });
             total_weight += it->weight;
@@ -176,9 +172,9 @@ Move PolyglotBook::probe(const Board& pos, int max_fullmove, bool pick_best) con
     }
 
     thread_local std::mt19937 rng{ std::random_device{}() };
-    std::uniform_int_distribution<uint32_t> dist(0, total_weight - 1);
-    uint32_t r = dist(rng);
-    uint32_t acc = 0;
+    std::uniform_int_distribution<uint64_t> dist(0, total_weight - 1);
+    uint64_t r = dist(rng);
+    uint64_t acc = 0;
     for (const auto& c : cands) {
         acc += c.weight;
         if (r < acc) return c.move;
