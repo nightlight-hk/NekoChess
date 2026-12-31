@@ -12,10 +12,10 @@ class Board;
 
 namespace nekochess::nnue {
 
-// Architecture from PLAN.md: (768x10 -> 1024)x2 -> 1x8
+// Architecture: (768x10 -> 2048)x2 -> 1x8
 constexpr int INPUT_SIZE     = 768;
 constexpr int KING_BUCKETS   = 10;
-constexpr int HIDDEN_SIZE    = 1024;
+constexpr int HIDDEN_SIZE    = 2048;
 constexpr int OUTPUT_BUCKETS = 8;
 constexpr int QA             = 255;
 constexpr int QB             = 64;

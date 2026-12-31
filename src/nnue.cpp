@@ -164,10 +164,10 @@ struct Sse2Output {
     int64_t sum = 0;
     template<int Removed, bool Refresh = false, int Added = 1>
     void half(const InputRows& input, const int16_t* weights) {
-        // Each madd combines two products. Widen the horizontal sum of
-        // each perspective before combining the two perspectives.
+        // Each madd combines two products. Widen each accumulator vector's
+        // lanes to int64_t before summing so HIDDEN_SIZE up to 4096 cannot overflow.
         constexpr int N = sizeof(__m128i) / sizeof(int16_t);
-        static_assert((2LL * HIDDEN_SIZE / N) * QA * QA * 128 <= INT32_MAX);
+        static_assert((HIDDEN_SIZE / (2LL * N)) * QA * QA * 128 <= INT32_MAX);
         static_assert(HIDDEN_SIZE % (4 * N) == 0);
         const __m128i zero = _mm_setzero_si128(), qa = _mm_set1_epi16(QA);
         __m128i sums[4] = {};
@@ -192,9 +192,10 @@ struct Sse2Output {
                 sums[j] = _mm_add_epi32(sums[j], _mm_madd_epi16(_mm_mullo_epi16(c, w), c));
             }
         }
-        const __m128i total = _mm_add_epi32(_mm_add_epi32(sums[0], sums[1]), _mm_add_epi32(sums[2], sums[3]));
-        alignas(32) int32_t lanes[N / 2];
-        _mm_store_si128(reinterpret_cast<__m128i*>(lanes), total);
+        alignas(16) int32_t lanes[2 * N];
+        for (int j = 0; j < 4; ++j) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(lanes + j * (N / 2)), sums[j]);
+        }
         for (int32_t x : lanes) sum += x;
     }
     int finish(int16_t bias) const { return scale_output(sum, bias); }
@@ -219,8 +220,8 @@ void apply_sse2(int16_t* dst, const int16_t* src,
 
 #if defined(NEKOCHESS_ARM64)
 struct NeonOutput {
-    // Each signed lane combines at most 256 products from the two halves.
-    static_assert((2LL * HIDDEN_SIZE / 8) * QA * QA * 128 <= INT32_MAX);
+    // Each signed lane in lo[j]/hi[j] combines 2 * HIDDEN_SIZE / 32 products across both halves.
+    static_assert((2LL * HIDDEN_SIZE / 32) * QA * QA * 128 <= INT32_MAX);
     static_assert(HIDDEN_SIZE % 32 == 0);
     int32x4_t lo[4] = {}, hi[4] = {};
 
@@ -249,7 +250,7 @@ struct NeonOutput {
 
     int finish(int16_t bias) const {
         auto reduce = [](const int32x4_t* v) {
-            return vaddlvq_s32(vaddq_s32(vaddq_s32(v[0], v[1]), vaddq_s32(v[2], v[3])));
+            return vaddlvq_s32(v[0]) + vaddlvq_s32(v[1]) + vaddlvq_s32(v[2]) + vaddlvq_s32(v[3]);
         };
         return scale_output(reduce(lo) + reduce(hi), bias);
     }
@@ -876,7 +877,8 @@ bool run_selftest() {
         ~NetGuard() { g_network = std::move(saved); g_eval_cache = std::move(cache); }
     } guard;
 
-    State state;
+    auto state_ptr = std::make_unique<State>();
+    State& state = *state_ptr;
     Board pos;
     // In memory, so neither a missing temporary directory nor a read-only
     // installation can silently bypass the format and validation checks.
