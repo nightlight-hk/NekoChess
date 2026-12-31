@@ -2,7 +2,6 @@ ref_engines/
 files/
 temp/
 PLAN.md
-AGENTS.md
 build/
 *.exe
 *.o
