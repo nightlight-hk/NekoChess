@@ -118,45 +118,110 @@ void apply_avx2(int16_t* dst, const int16_t* src,
 }
 
 struct Avx2Output {
-    int64_t sum = 0;
+    static constexpr int N = sizeof(__m256i) / sizeof(int16_t);
+    static_assert((4LL * HIDDEN_SIZE / (2 * N)) * QA * QA * 128 <= INT32_MAX);
+    static_assert(HIDDEN_SIZE % (4 * N) == 0);
+    static_assert((HIDDEN_SIZE * sizeof(int16_t)) % 64 == 0);
+    __m256i sums[4] = {};
+
     template<int Removed, bool Refresh = false, int Added = 1>
     __attribute__((target("avx2")))
     void half(const InputRows& input, const int16_t* weights) {
-        // Each madd combines two products. Widen the horizontal sum of
-        // each perspective before combining the two perspectives.
-        constexpr int N = sizeof(__m256i) / sizeof(int16_t);
-        static_assert((2LL * HIDDEN_SIZE / N) * QA * QA * 128 <= INT32_MAX);
-        static_assert(HIDDEN_SIZE % (4 * N) == 0);
         const __m256i zero = _mm256_setzero_si256(), qa = _mm256_set1_epi16(QA);
-        __m256i sums[4] = {};
         for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
             for (int j = 0; j < 4; ++j) {
                 const int k = i + N * j;
-                __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input.src + k));
+                __m256i a = _mm256_load_si256(reinterpret_cast<const __m256i*>(input.src + k));
                 if constexpr (Removed > 0) {
                     for (int r = 0; r < Removed; ++r)
-                        a = _mm256_sub_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input.remove[r] + k)));
-                    a = _mm256_add_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input.add + k)));
+                        a = _mm256_sub_epi16(a, _mm256_load_si256(reinterpret_cast<const __m256i*>(input.remove[r] + k)));
+                    a = _mm256_add_epi16(a, _mm256_load_si256(reinterpret_cast<const __m256i*>(input.add + k)));
                     if constexpr (Added >= 2)
-                        a = _mm256_add_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input.second_add + k)));
+                        a = _mm256_add_epi16(a, _mm256_load_si256(reinterpret_cast<const __m256i*>(input.second_add + k)));
                     if constexpr (Added == 3)
-                        a = _mm256_add_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(input.third_add + k)));
+                        a = _mm256_add_epi16(a, _mm256_load_si256(reinterpret_cast<const __m256i*>(input.third_add + k)));
                     if constexpr (Refresh)
                         _mm256_store_si256(reinterpret_cast<__m256i*>(input.finny + k), a);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(input.dst + k), a);
                 }
-                const __m256i w = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(weights + k));
+                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + k));
                 const __m256i c = _mm256_min_epi16(_mm256_max_epi16(a, zero), qa);
                 sums[j] = _mm256_add_epi32(sums[j], _mm256_madd_epi16(_mm256_mullo_epi16(c, w), c));
             }
         }
-        const __m256i total = _mm256_add_epi32(_mm256_add_epi32(sums[0], sums[1]), _mm256_add_epi32(sums[2], sums[3]));
-        alignas(32) int32_t lanes[N / 2];
-        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), total);
-        for (int32_t x : lanes) sum += x;
     }
-    int finish(int16_t bias) const { return scale_output(sum, bias); }
+
+    __attribute__((target("avx2")))
+    void refresh_and_half(int16_t* entry, int16_t* dst,
+                          const int16_t* const* removed, int nr,
+                          const int16_t* const* added, int na,
+                          const int16_t* weights) {
+        const __m256i zero = _mm256_setzero_si256(), qa = _mm256_set1_epi16(QA);
+        for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
+            __m256i a[4];
+            for (int j = 0; j < 4; ++j)
+                a[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(entry + i + N * j));
+            for (int r = 0; r < nr; ++r) {
+                const int16_t* row = removed[r] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = _mm256_sub_epi16(a[j], _mm256_load_si256(reinterpret_cast<const __m256i*>(row + N * j)));
+            }
+            for (int idx = 0; idx < na; ++idx) {
+                const int16_t* row = added[idx] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = _mm256_add_epi16(a[j], _mm256_load_si256(reinterpret_cast<const __m256i*>(row + N * j)));
+            }
+            for (int j = 0; j < 4; ++j) {
+                const int k = i + N * j;
+                _mm256_store_si256(reinterpret_cast<__m256i*>(entry + k), a[j]);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(dst + k), a[j]);
+                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + k));
+                const __m256i c = _mm256_min_epi16(_mm256_max_epi16(a[j], zero), qa);
+                sums[j] = _mm256_add_epi32(sums[j], _mm256_madd_epi16(_mm256_mullo_epi16(c, w), c));
+            }
+        }
+    }
+
+    __attribute__((target("avx2")))
+    int finish(int16_t bias) const {
+        const __m256i p01 = _mm256_add_epi32(sums[0], sums[1]);
+        const __m256i p23 = _mm256_add_epi32(sums[2], sums[3]);
+        alignas(32) int32_t lanes[N];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), p01);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + N / 2), p23);
+        int64_t sum = 0;
+        for (int32_t x : lanes) sum += x;
+        return scale_output(sum, bias);
+    }
 };
+
+__attribute__((target("avx2")))
+void refresh_values_avx2(int16_t* entry, int16_t* dst,
+                         const int16_t* const* removed, int nr,
+                         const int16_t* const* added, int na) {
+    constexpr int N = sizeof(__m256i) / sizeof(int16_t);
+    static_assert(HIDDEN_SIZE % (4 * N) == 0);
+    for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
+        __m256i a[4];
+        for (int j = 0; j < 4; ++j)
+            a[j] = _mm256_load_si256(reinterpret_cast<const __m256i*>(entry + i + N * j));
+        for (int r = 0; r < nr; ++r) {
+            const int16_t* row = removed[r] + i;
+            for (int j = 0; j < 4; ++j)
+                a[j] = _mm256_sub_epi16(a[j], _mm256_load_si256(reinterpret_cast<const __m256i*>(row + N * j)));
+        }
+        for (int idx = 0; idx < na; ++idx) {
+            const int16_t* row = added[idx] + i;
+            for (int j = 0; j < 4; ++j)
+                a[j] = _mm256_add_epi16(a[j], _mm256_load_si256(reinterpret_cast<const __m256i*>(row + N * j)));
+        }
+        for (int j = 0; j < 4; ++j) {
+            const int k = i + N * j;
+            _mm256_store_si256(reinterpret_cast<__m256i*>(entry + k), a[j]);
+            _mm256_store_si256(reinterpret_cast<__m256i*>(dst + k), a[j]);
+        }
+    }
+}
 #endif
 
 #if defined(NEKOCHESS_X86_64)
@@ -169,25 +234,26 @@ struct Sse2Output {
         constexpr int N = sizeof(__m128i) / sizeof(int16_t);
         static_assert((HIDDEN_SIZE / (2LL * N)) * QA * QA * 128 <= INT32_MAX);
         static_assert(HIDDEN_SIZE % (4 * N) == 0);
+        static_assert((HIDDEN_SIZE * sizeof(int16_t)) % 64 == 0);
         const __m128i zero = _mm_setzero_si128(), qa = _mm_set1_epi16(QA);
         __m128i sums[4] = {};
         for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
             for (int j = 0; j < 4; ++j) {
                 const int k = i + N * j;
-                __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.src + k));
+                __m128i a = _mm_load_si128(reinterpret_cast<const __m128i*>(input.src + k));
                 if constexpr (Removed > 0) {
                     for (int r = 0; r < Removed; ++r)
-                        a = _mm_sub_epi16(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.remove[r] + k)));
-                    a = _mm_add_epi16(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.add + k)));
+                        a = _mm_sub_epi16(a, _mm_load_si128(reinterpret_cast<const __m128i*>(input.remove[r] + k)));
+                    a = _mm_add_epi16(a, _mm_load_si128(reinterpret_cast<const __m128i*>(input.add + k)));
                     if constexpr (Added >= 2)
-                        a = _mm_add_epi16(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.second_add + k)));
+                        a = _mm_add_epi16(a, _mm_load_si128(reinterpret_cast<const __m128i*>(input.second_add + k)));
                     if constexpr (Added == 3)
-                        a = _mm_add_epi16(a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(input.third_add + k)));
+                        a = _mm_add_epi16(a, _mm_load_si128(reinterpret_cast<const __m128i*>(input.third_add + k)));
                     if constexpr (Refresh)
                         _mm_store_si128(reinterpret_cast<__m128i*>(input.finny + k), a);
                     _mm_store_si128(reinterpret_cast<__m128i*>(input.dst + k), a);
                 }
-                const __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights + k));
+                const __m128i w = _mm_load_si128(reinterpret_cast<const __m128i*>(weights + k));
                 const __m128i c = _mm_min_epi16(_mm_max_epi16(a, zero), qa);
                 sums[j] = _mm_add_epi32(sums[j], _mm_madd_epi16(_mm_mullo_epi16(c, w), c));
             }
@@ -198,6 +264,44 @@ struct Sse2Output {
         }
         for (int32_t x : lanes) sum += x;
     }
+
+    void refresh_and_half(int16_t* entry, int16_t* dst,
+                          const int16_t* const* removed, int nr,
+                          const int16_t* const* added, int na,
+                          const int16_t* weights) {
+        constexpr int N = sizeof(__m128i) / sizeof(int16_t);
+        const __m128i zero = _mm_setzero_si128(), qa = _mm_set1_epi16(QA);
+        __m128i sums[4] = {};
+        for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
+            __m128i a[4];
+            for (int j = 0; j < 4; ++j)
+                a[j] = _mm_load_si128(reinterpret_cast<const __m128i*>(entry + i + N * j));
+            for (int r = 0; r < nr; ++r) {
+                const int16_t* row = removed[r] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = _mm_sub_epi16(a[j], _mm_load_si128(reinterpret_cast<const __m128i*>(row + N * j)));
+            }
+            for (int idx = 0; idx < na; ++idx) {
+                const int16_t* row = added[idx] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = _mm_add_epi16(a[j], _mm_load_si128(reinterpret_cast<const __m128i*>(row + N * j)));
+            }
+            for (int j = 0; j < 4; ++j) {
+                const int k = i + N * j;
+                _mm_store_si128(reinterpret_cast<__m128i*>(entry + k), a[j]);
+                _mm_store_si128(reinterpret_cast<__m128i*>(dst + k), a[j]);
+                const __m128i w = _mm_load_si128(reinterpret_cast<const __m128i*>(weights + k));
+                const __m128i c = _mm_min_epi16(_mm_max_epi16(a[j], zero), qa);
+                sums[j] = _mm_add_epi32(sums[j], _mm_madd_epi16(_mm_mullo_epi16(c, w), c));
+            }
+        }
+        alignas(16) int32_t lanes[2 * N];
+        for (int j = 0; j < 4; ++j) {
+            _mm_store_si128(reinterpret_cast<__m128i*>(lanes + j * (N / 2)), sums[j]);
+        }
+        for (int32_t x : lanes) sum += x;
+    }
+
     int finish(int16_t bias) const { return scale_output(sum, bias); }
 };
 
@@ -241,6 +345,37 @@ struct NeonOutput {
                     vst1q_s16(input.dst + k, a);
                 }
                 const int16x8_t c = vminq_s16(vmaxq_s16(a, vdupq_n_s16(0)), vdupq_n_s16(QA));
+                const int16x8_t prod = vmulq_s16(c, vld1q_s16(weights + k));
+                lo[j] = vmlal_s16(lo[j], vget_low_s16(prod), vget_low_s16(c));
+                hi[j] = vmlal_high_s16(hi[j], prod, c);
+            }
+        }
+    }
+
+    void refresh_and_half(int16_t* entry, int16_t* dst,
+                          const int16_t* const* removed, int nr,
+                          const int16_t* const* added, int na,
+                          const int16_t* weights) {
+        const int16x8_t zero = vdupq_n_s16(0), qa = vdupq_n_s16(QA);
+        for (int i = 0; i < HIDDEN_SIZE; i += 32) {
+            int16x8_t a[4];
+            for (int j = 0; j < 4; ++j)
+                a[j] = vld1q_s16(entry + i + 8 * j);
+            for (int r = 0; r < nr; ++r) {
+                const int16_t* row = removed[r] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = vsubq_s16(a[j], vld1q_s16(row + 8 * j));
+            }
+            for (int idx = 0; idx < na; ++idx) {
+                const int16_t* row = added[idx] + i;
+                for (int j = 0; j < 4; ++j)
+                    a[j] = vaddq_s16(a[j], vld1q_s16(row + 8 * j));
+            }
+            for (int j = 0; j < 4; ++j) {
+                const int k = i + 8 * j;
+                vst1q_s16(entry + k, a[j]);
+                vst1q_s16(dst + k, a[j]);
+                const int16x8_t c = vminq_s16(vmaxq_s16(a[j], zero), qa);
                 const int16x8_t prod = vmulq_s16(c, vld1q_s16(weights + k));
                 lo[j] = vmlal_s16(lo[j], vget_low_s16(prod), vget_low_s16(c));
                 hi[j] = vmlal_high_s16(hi[j], prod, c);
@@ -293,6 +428,12 @@ void apply_rows(int16_t* dst, const int16_t* src,
 // and the stack receives the result without a separate read-back pass.
 void refresh_values(int16_t* entry, int16_t* dst, const int16_t* const* removed, int nr,
                     const int16_t* const* added, int na) {
+#if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
+    if (cpu_has_avx2()) {
+        refresh_values_avx2(entry, dst, removed, nr, added, na);
+        return;
+    }
+#endif
     constexpr int TILE = 64;
     static_assert(HIDDEN_SIZE % TILE == 0);
     for (int i = 0; i < HIDDEN_SIZE; i += TILE) {
@@ -460,8 +601,11 @@ static void refresh(State& state, const Network& net, Color perspective, Square 
             return;
         }
     }
-    refresh_values(entry.values, dst, removed, nr, added, na);
-    if constexpr (!std::is_void_v<Output>) output->template half<0>({dst}, weights);
+    if constexpr (!std::is_void_v<Output>) {
+        output->refresh_and_half(entry.values, dst, removed, nr, added, na, weights);
+    } else {
+        refresh_values(entry.values, dst, removed, nr, added, na);
+    }
 }
 
 void State::refresh_perspective(const Network& net, Color perspective, Square king_sq,
@@ -668,13 +812,20 @@ int forward_sse2(const int16_t stm_acc[HIDDEN_SIZE],
 #endif
 }
 
+#if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int forward_materialized_avx2(const int16_t* stm, const int16_t* ntm, const int16_t* weights, int16_t bias) {
+    return forward_materialized<Avx2Output>(stm, ntm, weights, bias);
+}
+#endif
+
 int forward_avx2(const int16_t stm_acc[HIDDEN_SIZE],
                  const int16_t ntm_acc[HIDDEN_SIZE],
                  const int16_t out_weights[2 * HIDDEN_SIZE],
                  int16_t out_bias) {
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
     if (cpu_has_avx2()) {
-        return forward_materialized<Avx2Output>(stm_acc, ntm_acc, out_weights, out_bias);
+        return forward_materialized_avx2(stm_acc, ntm_acc, out_weights, out_bias);
     }
 #endif
     return forward_sse2(stm_acc, ntm_acc, out_weights, out_bias);
@@ -684,9 +835,9 @@ static int forward(const Board& pos, const int16_t* stm_acc, const int16_t* ntm_
     const int bucket = output_bucket(bitboard::popcount(pos.occupied()));
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
     if (cpu_has_avx2()) {
-        return forward_materialized<Avx2Output>(stm_acc, ntm_acc,
-                                 g_network->output_weights[bucket],
-                                 g_network->output_bias[bucket]);
+        return forward_materialized_avx2(stm_acc, ntm_acc,
+                                         g_network->output_weights[bucket],
+                                         g_network->output_bias[bucket]);
     }
 #endif
 #if defined(NEKOCHESS_X86_64)
@@ -771,12 +922,19 @@ static int forward_incremental(State& state, const Board& pos) {
     return output.finish(net.output_bias[bucket]);
 }
 
+#if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+static int forward_incremental_avx2(State& state, const Board& pos) {
+    return forward_incremental<Avx2Output>(state, pos);
+}
+#endif
+
 int evaluate(const Board& pos) {
     assert(g_network != nullptr);
     State* st = const_cast<State*>(pos.nnue_state());
     if (!st) return evaluate_detached(pos);
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
-    if (cpu_has_avx2()) return forward_incremental<Avx2Output>(*st, pos);
+    if (cpu_has_avx2()) return forward_incremental_avx2(*st, pos);
 #endif
 #if defined(NEKOCHESS_X86_64)
     return forward_incremental<Sse2Output>(*st, pos);
