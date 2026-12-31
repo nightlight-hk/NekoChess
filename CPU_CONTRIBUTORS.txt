@@ -1,0 +1,35 @@
+================================================================================
+                        NekoChess — CPU Contributors
+================================================================================
+
+Training a strong NNUE chess engine from self-play requires massive amounts of
+CPU time. Thank you to everyone who donated their hardware and electricity to
+generate self-play training data for NekoChess with Nekogen!
+
+--------------------------------------------------------------------------------
+Self-Play Data Generation Contributors
+--------------------------------------------------------------------------------
+
+1. mou_ge_tai_shi_dian_nao
+   - Positions : 459,339,445
+   - Games     : ~7,713,377
+   - Runs      : NekoChess pre-v2.3 (273,692,264 pos) + NekoChess v2.3 (185,647,181 pos)
+
+2. Agent (@Agent-01)
+   - Positions : 206,031,984
+   - Games     : 3,464,966
+   - Runs      : Merged NekoChess self-play datasets (also Nekogen PR #1 & #2 author)
+
+3. NightCat (Project Author)
+   - Positions : 76,030,692
+   - Games     : 1,277,677
+   - Runs      : NekoChess pre-v2.3 (44,842,894 pos) + NekoChess v2.3 (31,187,798 pos)
+
+--------------------------------------------------------------------------------
+Total Self-Play Dataset (Phase 3 Pool)
+--------------------------------------------------------------------------------
+- Total Positions : 741,402,121
+- Total Games     : ~12,456,020
+- Format          : bulletformat (32 bytes/record, 22.10 GiB uncompressed)
+- Last Updated    : 2026-12-31
+================================================================================

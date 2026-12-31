@@ -162,3 +162,4 @@ src/
 ## License & Credits
 - **NekoChess:** [MIT License](LICENSE)
 - **Fathom** (Syzygy tablebase probing in `src/fathom/`): [MIT License](src/fathom/LICENSE)
+- **CPU Contributors:** See [CPU_CONTRIBUTORS.txt](CPU_CONTRIBUTORS.txt) for everyone who donated CPU time to generate NekoChess self-play training data.
