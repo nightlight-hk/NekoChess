@@ -16,11 +16,11 @@ Licensed under the **MIT License**.
 ## Features
 
 ### Evaluation
-- **Quantized NNUE (`.neko` v1 format):** `(768×10 → 1024)×2 → 1×8` architecture
+- **Quantized NNUE (`.neko` v1 format):** `(768×10 → 2048)×2 → 1×8` architecture (`31.5 MB` `.neko` v1 weights)
   - 10 horizontally mirrored king input buckets (side-to-move perspective)
   - 8 material-based output buckets with SCReLU activation (`QA = 255`, `QB = 64`, `EVAL_SCALE = 400`)
-  - Finny table refresh caching and lazy accumulator propagation
-  - Portable SIMD with runtime CPUID dispatch (x86-64 AVX2 / SSE2, ARM64 NEON)
+  - Fused SIMD Finny table refresh + output evaluation, lazy accumulator propagation, and compact L1-resident `int8_t` output weights (`64 KB → 32 KB`)
+  - Portable SIMD with runtime CPUID dispatch and overflow-safe widening (x86-64 AVX2 / SSE2, ARM64 NEON)
 - **Built-in PeSTO Fallback:** Tapered PeSTO evaluation is active automatically whenever `EvalFile` is `<empty>`.
 
 ### Search
@@ -45,27 +45,41 @@ Licensed under the **MIT License**.
 
 ## Strength & Benchmarks
 
-Measured natively on Windows (`g++ 16.1.0`, `ARCH=portable`, `fastchess`, `10+0.1`, 1 thread, `Hash=16`, `Phase2_Clean` `.neko` network, **142 games, 0 time losses**):
+Measured natively on Windows (`g++ 16.1.0`, `ARCH=portable`, `fastchess`, `v3_2048_p2_xl_final` `.neko` network).
 
-| Opponent | Games | W / D / L | Score | dElo (95% CI) | Anchor | Implied Elo |
+### Blitz Anchor Gauntlet (`10+0.1`, 1 thread, `Hash=16`, 100 games, 0 time losses)
+
+| Opponent | Games | W / D / L | Score | dElo (±95% CI) | Anchor | Implied Elo |
 | :--- | ---: | :---: | :---: | :---: | :---: | ---: |
-| `NekoChess 6b2c342` (prev.) | 20 | 18 / 1 / 1 | 92.5% | +436 (−176/+362) | — | — |
-| `Stockfish 19` (`UCI_Elo=3190`) | 40 | 26 / 10 / 4 | 77.5% | +215 (−92/+131) | 3,190 | 3,405 |
-| `Patricia 5.1` | 42 | 11 / 24 / 7 | 54.8% | +33 (−69/+72) | ~3,500 | 3,533 |
-| `Reckless 0.9.0` | 20 | 0 / 10 / 10 | 25.0% | −191 (−128/+93) | ~3,766 | 3,575 |
-| `Stockfish 19` (Full) | 20 | 0 / 3 / 17 | 7.5% | −436 (−362/+142) | ~3,780 | 3,344 |
+| `Stockfish 19` (`UCI_Elo=3190`) | 40 | 28 / 10 / 2 | 82.5% | +269 ± 111 | 3,190 | 3,459 |
+| `Patricia 5.1` | 40 | 13 / 20 / 7 | 57.5% | +53 ± 62 | ~3,500 | 3,553 |
+| `Reckless 0.9.0` | 20 | 1 / 11 / 8 | 32.5% | −127 ± 81 | ~3,766 | 3,639 |
 
-- **Combined CCRL Blitz 1CPU MLE Estimate:** **`~3,517 ± 84 Elo`** (`95% CI: 3,433–3,601`)
-  - Conservative (`SF19 = 3,700`): `~3,501 ± 82 Elo`
-  - Patricia + Reckless only: `~3,544 ± 92 Elo`
+- **Logistic MLE (`10+0.1`):**
+  - 3-anchor (`SF19 3190` + `Patricia` + `Reckless`): **`~3,546 ± 82 Elo`** (`95% CI: 3,465–3,628`)
+  - `Patricia + Reckless` only: **`~3,578 ± 93 Elo`** (`95% CI: 3,485–3,672`)
 
-### `bench 12` Speed (Native Windows)
+### Longer Time Control (`60+0.6`, 1 thread, `Hash=64`, 50 games, 0 time losses)
+
+| Opponent | Games | W / D / L | Score | dElo (±95% CI) | Anchor | Implied Elo |
+| :--- | ---: | :---: | :---: | :---: | :---: | ---: |
+| `NekoChess v2.3` (`1024`, `Phase2_Clean`) | 20 | 4 / 14 / 2 | 55.0% | +35 ± 83 | — | — |
+| `Patricia 5.1` | 20 | 5 / 13 / 2 | 57.5% | +53 ± 102 | ~3,500 | 3,553 |
+| `Reckless 0.9.0` | 10 | 0 / 8 / 2 | 40.0% | −70 ± 134 | ~3,766 | 3,696 |
+
+- **Logistic MLE (`60+0.6`, `Patricia + Reckless`):** **`~3,598 ± 132 Elo`** (`95% CI: 3,466–3,730`)
+- **Pooled `10+0.1` + `60+0.6` (`90` games vs `Patricia + Reckless`):** **`~3,585 ± 76 Elo`** (`95% CI: 3,509–3,661`)
+
+### Equal-Nodes Architecture Gain (`50,000` nodes/move, 1 thread, `Hash=16`, 60 games, 0 time losses)
+- `v3_2048_p2_xl_final` (`2048`) vs `Phase2_Clean` (`1024`): **`21 / 35 / 4` (`64.2%`, `+101 ± 45 Elo`, `LOS: 100.0%`)**
+
+### `bench 12` Speed (Native Windows, `g++ 16.1.0`, median of 5 runs)
 
 | Configuration | Portable (`x86-64`) | Native (`-march=native` + PEXT) |
 | :--- | ---: | ---: |
-| PeSTO (`1T`) | 3.37 MNPS | 3.43 MNPS |
-| NNUE `Phase2_Clean` (`1T`) | 1.84 MNPS | 1.89 MNPS |
-| NNUE `Phase2_Clean` (`4T`) | 5.46 MNPS | 5.68 MNPS |
+| PeSTO (`1T`) | 2.27 MNPS | 2.44 MNPS |
+| NNUE `v3_2048` (`1T`) | 0.78 MNPS | 0.84 MNPS |
+| NNUE `v3_2048` (`4T`) | 2.87 MNPS | 2.82 MNPS |
 
 ---
 
