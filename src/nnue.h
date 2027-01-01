@@ -56,7 +56,10 @@ struct Network {
     // [OUTPUT_BUCKETS][2 * HIDDEN_SIZE] (STM perspective first, NTM second)
     // Clamped so |weight| <= 128 for overflow-safe SCReLU int16 multiplication.
     alignas(64) int16_t output_weights[OUTPUT_BUCKETS][2 * HIDDEN_SIZE];
+    // Compact L1-resident copy populated when all weights fit in signed int8 [-128, 127].
+    alignas(64) int8_t output_weights_i8[OUTPUT_BUCKETS][2 * HIDDEN_SIZE];
     int16_t output_bias[OUTPUT_BUCKETS];
+    bool has_i8_output_weights = false;
 };
 
 struct DirtyPiece {

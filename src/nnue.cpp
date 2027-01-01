@@ -65,8 +65,8 @@ struct InputRows {
     int16_t* finny = nullptr;
 };
 
-template<class Output>
-int forward_materialized(const int16_t* stm, const int16_t* ntm, const int16_t* weights, int16_t bias) {
+template<class Output, class WeightT = int16_t>
+int forward_materialized(const int16_t* stm, const int16_t* ntm, const WeightT* weights, int16_t bias) {
     Output output;
     output.template half<0>({stm}, weights);
     output.template half<0>({ntm}, weights + HIDDEN_SIZE);
@@ -124,9 +124,18 @@ struct Avx2Output {
     static_assert((HIDDEN_SIZE * sizeof(int16_t)) % 64 == 0);
     __m256i sums[4] = {};
 
-    template<int Removed, bool Refresh = false, int Added = 1>
+    template<class WeightT>
     __attribute__((target("avx2")))
-    void half(const InputRows& input, const int16_t* weights) {
+    static inline __m256i load_weights(const WeightT* ptr) {
+        if constexpr (std::is_same_v<WeightT, int8_t>)
+            return _mm256_cvtepi8_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(ptr)));
+        else
+            return _mm256_load_si256(reinterpret_cast<const __m256i*>(ptr));
+    }
+
+    template<int Removed, bool Refresh = false, int Added = 1, class WeightT = int16_t>
+    __attribute__((target("avx2")))
+    void half(const InputRows& input, const WeightT* weights) {
         const __m256i zero = _mm256_setzero_si256(), qa = _mm256_set1_epi16(QA);
         for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
             for (int j = 0; j < 4; ++j) {
@@ -144,18 +153,19 @@ struct Avx2Output {
                         _mm256_store_si256(reinterpret_cast<__m256i*>(input.finny + k), a);
                     _mm256_store_si256(reinterpret_cast<__m256i*>(input.dst + k), a);
                 }
-                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + k));
+                const __m256i w = load_weights(weights + k);
                 const __m256i c = _mm256_min_epi16(_mm256_max_epi16(a, zero), qa);
                 sums[j] = _mm256_add_epi32(sums[j], _mm256_madd_epi16(_mm256_mullo_epi16(c, w), c));
             }
         }
     }
 
+    template<class WeightT = int16_t>
     __attribute__((target("avx2")))
     void refresh_and_half(int16_t* entry, int16_t* dst,
                           const int16_t* const* removed, int nr,
                           const int16_t* const* added, int na,
-                          const int16_t* weights) {
+                          const WeightT* weights) {
         const __m256i zero = _mm256_setzero_si256(), qa = _mm256_set1_epi16(QA);
         for (int i = 0; i < HIDDEN_SIZE; i += 4 * N) {
             __m256i a[4];
@@ -175,7 +185,7 @@ struct Avx2Output {
                 const int k = i + N * j;
                 _mm256_store_si256(reinterpret_cast<__m256i*>(entry + k), a[j]);
                 _mm256_store_si256(reinterpret_cast<__m256i*>(dst + k), a[j]);
-                const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i*>(weights + k));
+                const __m256i w = load_weights(weights + k);
                 const __m256i c = _mm256_min_epi16(_mm256_max_epi16(a[j], zero), qa);
                 sums[j] = _mm256_add_epi32(sums[j], _mm256_madd_epi16(_mm256_mullo_epi16(c, w), c));
             }
@@ -329,8 +339,16 @@ struct NeonOutput {
     static_assert(HIDDEN_SIZE % 32 == 0);
     int32x4_t lo[4] = {}, hi[4] = {};
 
-    template<int Removed, bool Refresh = false, int Added = 1>
-    void half(const InputRows& input, const int16_t* weights) {
+    template<class WeightT>
+    static inline int16x8_t load_weights(const WeightT* ptr) {
+        if constexpr (std::is_same_v<WeightT, int8_t>)
+            return vmovl_s8(vld1_s8(ptr));
+        else
+            return vld1q_s16(ptr);
+    }
+
+    template<int Removed, bool Refresh = false, int Added = 1, class WeightT = int16_t>
+    void half(const InputRows& input, const WeightT* weights) {
         for (int i = 0; i < HIDDEN_SIZE; i += 32) {
             for (int j = 0; j < 4; ++j) {
                 const int k = i + 8 * j;
@@ -345,17 +363,18 @@ struct NeonOutput {
                     vst1q_s16(input.dst + k, a);
                 }
                 const int16x8_t c = vminq_s16(vmaxq_s16(a, vdupq_n_s16(0)), vdupq_n_s16(QA));
-                const int16x8_t prod = vmulq_s16(c, vld1q_s16(weights + k));
+                const int16x8_t prod = vmulq_s16(c, load_weights(weights + k));
                 lo[j] = vmlal_s16(lo[j], vget_low_s16(prod), vget_low_s16(c));
                 hi[j] = vmlal_high_s16(hi[j], prod, c);
             }
         }
     }
 
+    template<class WeightT = int16_t>
     void refresh_and_half(int16_t* entry, int16_t* dst,
                           const int16_t* const* removed, int nr,
                           const int16_t* const* added, int na,
-                          const int16_t* weights) {
+                          const WeightT* weights) {
         const int16x8_t zero = vdupq_n_s16(0), qa = vdupq_n_s16(QA);
         for (int i = 0; i < HIDDEN_SIZE; i += 32) {
             int16x8_t a[4];
@@ -376,7 +395,7 @@ struct NeonOutput {
                 vst1q_s16(entry + k, a[j]);
                 vst1q_s16(dst + k, a[j]);
                 const int16x8_t c = vminq_s16(vmaxq_s16(a[j], zero), qa);
-                const int16x8_t prod = vmulq_s16(c, vld1q_s16(weights + k));
+                const int16x8_t prod = vmulq_s16(c, load_weights(weights + k));
                 lo[j] = vmlal_s16(lo[j], vget_low_s16(prod), vget_low_s16(c));
                 hi[j] = vmlal_high_s16(hi[j], prod, c);
             }
@@ -514,10 +533,10 @@ void State::pop() {
 
 // Output=void only refreshes the accumulator (root setup or scalar path).
 // Otherwise update this half of the output while the new rows are hot.
-template<class Output>
+template<class Output, class WeightT = int16_t>
 static void refresh(State& state, const Network& net, Color perspective, Square king_sq,
                     const Bitboard pieces_bb[PIECE_TYPE_NB], const Bitboard color_bb[COLOR_NB],
-                    Output* output, const int16_t* weights) {
+                    Output* output, const WeightT* weights) {
     Square rel_king = relative_square(perspective, king_sq);
     int mirror = file_of(rel_king) >= 4 ? 1 : 0;
     int bucket = KING_BUCKET[rel_king];
@@ -611,7 +630,7 @@ static void refresh(State& state, const Network& net, Color perspective, Square 
 void State::refresh_perspective(const Network& net, Color perspective, Square king_sq,
                                 const Bitboard pieces_bb[PIECE_TYPE_NB],
                                 const Bitboard color_bb[COLOR_NB]) {
-    refresh<void>(*this, net, perspective, king_sq, pieces_bb, color_bb, nullptr, nullptr);
+    refresh<void, int16_t>(*this, net, perspective, king_sq, pieces_bb, color_bb, nullptr, nullptr);
 }
 
 bool State::try_propagate(const Network& net, Color perspective) {
@@ -752,6 +771,18 @@ static bool read_network(std::istream& in, std::streamsize file_size) {
     }
 
     if (!validate_weights(*net)) return false;
+    bool all_i8 = true;
+    for (int b = 0; b < OUTPUT_BUCKETS && all_i8; ++b) {
+        for (int i = 0; i < 2 * HIDDEN_SIZE; ++i) {
+            int16_t w = net->output_weights[b][i];
+            if (w < -128 || w > 127) {
+                all_i8 = false;
+                break;
+            }
+            net->output_weights_i8[b][i] = static_cast<int8_t>(w);
+        }
+    }
+    net->has_i8_output_weights = all_i8;
     g_eval_cache = std::make_unique<EvalCache>();
     g_network = std::move(net);
     return true;
@@ -813,9 +844,10 @@ int forward_sse2(const int16_t stm_acc[HIDDEN_SIZE],
 }
 
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
+template<class WeightT = int16_t>
 __attribute__((target("avx2")))
-static int forward_materialized_avx2(const int16_t* stm, const int16_t* ntm, const int16_t* weights, int16_t bias) {
-    return forward_materialized<Avx2Output>(stm, ntm, weights, bias);
+static int forward_materialized_avx2(const int16_t* stm, const int16_t* ntm, const WeightT* weights, int16_t bias) {
+    return forward_materialized<Avx2Output, WeightT>(stm, ntm, weights, bias);
 }
 #endif
 
@@ -835,6 +867,11 @@ static int forward(const Board& pos, const int16_t* stm_acc, const int16_t* ntm_
     const int bucket = output_bucket(bitboard::popcount(pos.occupied()));
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
     if (cpu_has_avx2()) {
+        if (g_network->has_i8_output_weights) {
+            return forward_materialized_avx2(stm_acc, ntm_acc,
+                                             g_network->output_weights_i8[bucket],
+                                             g_network->output_bias[bucket]);
+        }
         return forward_materialized_avx2(stm_acc, ntm_acc,
                                          g_network->output_weights[bucket],
                                          g_network->output_bias[bucket]);
@@ -845,6 +882,11 @@ static int forward(const Board& pos, const int16_t* stm_acc, const int16_t* ntm_
                         g_network->output_weights[bucket],
                         g_network->output_bias[bucket]);
 #elif defined(NEKOCHESS_ARM64)
+    if (g_network->has_i8_output_weights) {
+        return forward_materialized<NeonOutput, int8_t>(stm_acc, ntm_acc,
+                                 g_network->output_weights_i8[bucket],
+                                 g_network->output_bias[bucket]);
+    }
     return forward_materialized<NeonOutput>(stm_acc, ntm_acc,
                              g_network->output_weights[bucket],
                              g_network->output_bias[bucket]);
@@ -867,7 +909,7 @@ static int evaluate_detached(const Board& pos) {
     return forward(pos, acc.values[stm], acc.values[~stm]);
 }
 
-template<class Output>
+template<class Output, class WeightT = int16_t>
 static int forward_incremental(State& state, const Board& pos) {
     const Network& net = *g_network;
     const int bucket = output_bucket(bitboard::popcount(pos.occupied()));
@@ -875,9 +917,12 @@ static int forward_incremental(State& state, const Board& pos) {
     const int p = state.top;
     auto& frame = state.stack[p];
     const auto& dp = frame.dirty;
+    const WeightT* bucket_w;
+    if constexpr (std::is_same_v<WeightT, int8_t>) bucket_w = net.output_weights_i8[bucket];
+    else bucket_w = net.output_weights[bucket];
     Output output;
     for (Color side : {stm, ~stm}) {
-        const int16_t* weights = net.output_weights[bucket] + (side == stm ? 0 : HIDDEN_SIZE);
+        const WeightT* weights = bucket_w + (side == stm ? 0 : HIDDEN_SIZE);
         int16_t* dst = state.values(p, side);
         const Square k = dp.king_sq[side];
         if (!frame.computed[side] && p && dp.add_count == 1 && state.stack[p - 1].computed[side] &&
@@ -925,7 +970,8 @@ static int forward_incremental(State& state, const Board& pos) {
 #if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
 __attribute__((target("avx2")))
 static int forward_incremental_avx2(State& state, const Board& pos) {
-    return forward_incremental<Avx2Output>(state, pos);
+    if (g_network->has_i8_output_weights) return forward_incremental<Avx2Output, int8_t>(state, pos);
+    return forward_incremental<Avx2Output, int16_t>(state, pos);
 }
 #endif
 
@@ -939,7 +985,8 @@ int evaluate(const Board& pos) {
 #if defined(NEKOCHESS_X86_64)
     return forward_incremental<Sse2Output>(*st, pos);
 #elif defined(NEKOCHESS_ARM64)
-    return forward_incremental<NeonOutput>(*st, pos);
+    if (g_network->has_i8_output_weights) return forward_incremental<NeonOutput, int8_t>(*st, pos);
+    return forward_incremental<NeonOutput, int16_t>(*st, pos);
 #else
     st->ensure_computed(*g_network, WHITE, pos);
     st->ensure_computed(*g_network, BLACK, pos);
@@ -1017,6 +1064,20 @@ bool run_selftest() {
         int s2 = forward_scalar(stm_acc, ntm_acc, net->output_weights[t % OUTPUT_BUCKETS], net->output_bias[t % OUTPUT_BUCKETS]);
         int e2 = forward_sse2(stm_acc, ntm_acc, net->output_weights[t % OUTPUT_BUCKETS], net->output_bias[t % OUTPUT_BUCKETS]);
         int a2 = forward_avx2(stm_acc, ntm_acc, net->output_weights[t % OUTPUT_BUCKETS], net->output_bias[t % OUTPUT_BUCKETS]);
+#if defined(NEKOCHESS_HAS_RUNTIME_AVX2)
+        if (cpu_has_avx2()) {
+            alignas(64) int8_t w_i8[2 * HIDDEN_SIZE];
+            for (int i = 0; i < 2 * HIDDEN_SIZE; ++i)
+                w_i8[i] = static_cast<int8_t>(std::clamp<int>(net->output_weights[t % OUTPUT_BUCKETS][i], -128, 127));
+            alignas(64) int16_t w_ref[2 * HIDDEN_SIZE];
+            for (int i = 0; i < 2 * HIDDEN_SIZE; ++i) w_ref[i] = w_i8[i];
+            if (forward_scalar(stm_acc, ntm_acc, w_ref, net->output_bias[t % OUTPUT_BUCKETS]) !=
+                forward_materialized_avx2(stm_acc, ntm_acc, w_i8, net->output_bias[t % OUTPUT_BUCKETS])) {
+                std::cerr << "NNUE selftest FAIL: avx2 int8 output mismatch\n";
+                return false;
+            }
+        }
+#endif
 #if defined(NEKOCHESS_ARM64)
         if (s2 != forward_materialized<NeonOutput>(stm_acc, ntm_acc, net->output_weights[t % OUTPUT_BUCKETS],
                                     net->output_bias[t % OUTPUT_BUCKETS])) return false;
