@@ -1165,11 +1165,11 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
     Move* tried = scratch.tried;
     int noisy_count = 0;
 
-    const int lmp_limit = (5 + depth * depth) / ((has_prev_eval && !improving) ? 2 : 1);
+    const int lmp_limit = (3 + depth * depth) / ((has_prev_eval && !improving) ? 2 : 1);
     const bool prune_quiets = !is_root && !is_pv && !in_check && pos.halfmove_clock() < 99;
     while (true) {
         const bool can_prune = prune_quiets && best_score > SCORE_TB_LOSS_IN_MAX_PLY;
-        const bool checks_only = can_prune && ((depth <= 4 && quiets_tried >= lmp_limit) ||
+        const bool checks_only = can_prune && ((depth <= 6 && quiets_tried >= lmp_limit) ||
                                                (depth <= 2 && eval + 150 * depth <= alpha));
         Move m = picker.next(checks_only);
         if (m == MOVE_NONE) break;
@@ -1179,12 +1179,18 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
         bool noisy = is_capture(m) || is_promotion(m);
         Piece moved_p = pos.piece_on(from_sq(m));
         const bool reduce = depth >= 3 && moves_searched >= (is_pv ? 4 : 3) && !noisy && !in_check;
+        // LMR-depth Futility Pruning for non-checking quiet moves.
+        const int lmr_r = (depth >= 1 && moves_searched >= 1)
+            ? g_lmr_table[std::min(depth, 63)][std::min(moves_searched, 63)] : 0;
+        const int lmr_depth = std::max(0, depth - lmr_r);
+        const bool fp_prune = !noisy && !checks_only && can_prune && lmr_depth <= 5 &&
+                              static_eval + 120 + 110 * lmr_depth <= alpha;
         // Read live history only for moves that can use it. Earlier children
         // may have changed it since the picker ordered the quiet moves.
-        const bool test_history = !noisy && !checks_only && can_prune && ply >= 2 && depth <= 2;
+        const bool test_history = !noisy && !checks_only && can_prune && ply >= 2 && depth <= 4;
         const int qh = (test_history || reduce) ? get_quiet_history(pos.side_to_move(), m, moved_p, ply) : 0;
-        const bool history_prune = test_history && qh < -4000 * depth;
-        const bool pruning = !noisy && (checks_only || history_prune);
+        const bool history_prune = test_history && qh < -2500 * depth;
+        const bool pruning = !noisy && (checks_only || fp_prune || history_prune);
         const bool gives_chk = (pruning || reduce) && picker.gives_check(m);
         if (pruning && !gives_chk) continue;
 
@@ -1205,9 +1211,9 @@ int SearchWorker::alphabeta(Board& pos, int alpha, int beta, int depth, int ply,
         // promotions, and at least one searched move even on a fail low.
         // The Phase 2 advantage disappeared after rescaling qsearch.
         if (picker.stage == STAGE_BAD_NOISY && can_prune && depth <= 6 &&
-            !verifying && !is_excluded && !is_promotion(m) && !nnue::is_loaded() &&
+            !verifying && !is_excluded && !is_promotion(m) &&
             std::abs(alpha) < SCORE_TB_WIN_IN_MAX_PLY &&
-            !Searcher::see_ge(pos, m, -80 * depth) && !pos.gives_check(m)) continue;
+            !Searcher::see_ge(pos, m, -90 * depth) && !pos.gives_check(m)) continue;
 #endif
 
 #ifndef NEKOCHESS_DISABLE_CHECK_SEE
